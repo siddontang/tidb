@@ -1457,7 +1457,9 @@ func getPossibleAccessPaths(ctx base.PlanContext, tableHints *hint.PlanHints, in
 	var latestIndexes map[int64]*model.IndexInfo
 	var err error
 	// Inverted Index can not be used as access path index.
-	invertedIndexes := make(map[string]struct{})
+	// pathlessIndexes are public indexes that never yield an access path;
+	// index hints naming them are ignored.
+	pathlessIndexes := make(map[string]struct{})
 
 	// When NO_INDEX_LOOKUP_PUSHDOWN hint is specified, we should set `forceNoIndexLookUpPushDown = true` to avoid
 	// using index look up push down even if other hint or system variable `tidb_index_lookup_pushdown_policy`
@@ -1496,8 +1498,10 @@ func getPossibleAccessPaths(ctx base.PlanContext, tableHints *hint.PlanHints, in
 					continue
 				}
 			}
-			if index.InvertedInfo != nil {
-				invertedIndexes[index.Name.L] = struct{}{}
+			// A metadata-only FULLTEXT index has no data anywhere, so it is
+			// never an access path; MySQL also ignores it for index hints.
+			if index.InvertedInfo != nil || index.IsMetadataOnlyFullText() {
+				pathlessIndexes[index.Name.L] = struct{}{}
 				continue
 			}
 			if index.IsColumnarIndex() {
@@ -1585,7 +1589,7 @@ func getPossibleAccessPaths(ctx base.PlanContext, tableHints *hint.PlanHints, in
 		}
 
 		for _, idxName := range hint.IndexNames {
-			if _, ok := invertedIndexes[idxName.L]; ok {
+			if _, ok := pathlessIndexes[idxName.L]; ok {
 				continue
 			}
 			path := getPathByIndexName(publicPaths, idxName, tblInfo)

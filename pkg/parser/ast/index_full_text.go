@@ -142,6 +142,11 @@ type FullTextIndexInfo struct {
 	// column declaration order and, within each column, the parser declaration order.
 	// Each array position is a Tantivy field ID.
 	IndexFields []FullTextIndexFieldInfo `json:"index_fields,omitempty"`
+	// MetadataOnly marks a FULLTEXT index created outside Starter deployment
+	// mode, where no full-text engine exists. Such an index has no data: no
+	// backfill builds it, DML does not maintain it, the planner never reads
+	// it, and MATCH ... AGAINST is evaluated row by row in TiDB instead.
+	MetadataOnly bool `json:"metadata_only,omitempty"`
 }
 
 // FullTextIndexFieldInfo is one field in a full-text index.

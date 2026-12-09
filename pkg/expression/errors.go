@@ -60,6 +60,8 @@ var (
 	errUserLockWrongName             = dbterror.ClassExpression.NewStd(mysql.ErrUserLockWrongName)
 	errJSONInBooleanContext          = dbterror.ClassExpression.NewStd(mysql.ErrJSONInBooleanContext)
 	errBadNull                       = dbterror.ClassExpression.NewStd(mysql.ErrBadNull)
+	// errFTSSyntax reports an invalid boolean-mode AGAINST string, like InnoDB does.
+	errFTSSyntax = dbterror.ClassExpression.NewStdErr(mysql.ErrParse, pmysql.Message("%s", nil))
 
 	// Sequence usage privilege check.
 	errSequenceAccessDenied      = dbterror.ClassExpression.NewStd(mysql.ErrTableaccessDenied)

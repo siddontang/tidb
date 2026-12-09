@@ -587,6 +587,10 @@ func (e *memtableRetriever) setDataForStatisticsInTable(
 			if key.Length != types.UnspecifiedLength {
 				subPart = key.Length
 			}
+			indexType := "BTREE"
+			if index.IsMetadataOnlyFullText() {
+				indexType = "FULLTEXT"
+			}
 
 			record := types.MakeDatums(
 				infoschema.CatalogVal, // TABLE_CATALOG
@@ -602,7 +606,7 @@ func (e *memtableRetriever) setDataForStatisticsInTable(
 				subPart,               // SUB_PART
 				nil,                   // PACKED
 				nullable,              // NULLABLE
-				"BTREE",               // INDEX_TYPE
+				indexType,             // INDEX_TYPE
 				"",                    // COMMENT
 				index.Comment,         // INDEX_COMMENT
 				visible,               // IS_VISIBLE

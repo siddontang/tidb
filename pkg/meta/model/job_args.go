@@ -1659,9 +1659,9 @@ func (a *ModifyIndexArgs) getArgsV1(job *Job) []any {
 
 	// Add columnar index. JobVersion1 args carry only the first index part and drop
 	// FullTextIndexPartSpecifications, so a multi-column or column-level-parser
-	// FULLTEXT job would be silently truncated. FULLTEXT requires Starter/NextGen,
-	// where the job version is always JobVersion2, so this is not reachable today;
-	// reject such statements if FULLTEXT is ever enabled in classic mode.
+	// FULLTEXT job would be silently truncated. Starter always uses JobVersion2,
+	// and outside Starter the DDL executor rejects such metadata-only FULLTEXT
+	// statements while JobVersion1 is in use.
 	if job.Type == ActionAddColumnarIndex {
 		arg := a.IndexArgs[0]
 		return []any{arg.IndexName, arg.IndexPartSpecifications[0], arg.IndexOption, arg.FuncExpr, arg.ColumnarIndexType}

@@ -159,7 +159,7 @@ func (*FullTextIndexResolverWhere) onEnterDataSource(v *FullTextIndexPlanVisitor
 
 func findMatchingFullTextIndex(ds *logicalop.DataSource, ftsInfo *expression.FTSInfo) *model.IndexInfo {
 	for _, idx := range ds.TableInfo.Indices {
-		if idx.FullTextInfo == nil || !idx.IsPublic() || len(idx.Columns) != 1 {
+		if idx.FullTextInfo == nil || idx.FullTextInfo.MetadataOnly || !idx.IsPublic() || len(idx.Columns) != 1 {
 			continue
 		}
 		if ds.TableInfo.Columns[idx.Columns[0].Offset].ID == ftsInfo.Column.ID {

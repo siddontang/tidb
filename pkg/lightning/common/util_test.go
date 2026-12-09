@@ -28,6 +28,7 @@ import (
 	"github.com/pingcap/failpoint"
 	"github.com/pingcap/tidb/pkg/lightning/common"
 	"github.com/pingcap/tidb/pkg/lightning/log"
+	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/server"
@@ -293,6 +294,21 @@ CREATE TABLE multi_indexes (
 		require.Equal(t, tt.singleSQL, singleSQL)
 		require.Equal(t, tt.multiSQLs, multiSQLs)
 	}
+}
+
+func TestGetDropIndexInfosKeepsColumnarIndexes(t *testing.T) {
+	col := &model.ColumnInfo{ID: 1, Name: ast.NewCIStr("c"), Offset: 0, State: model.StatePublic}
+	idxCol := []*model.IndexColumn{{Name: col.Name, Offset: 0}}
+	plain := &model.IndexInfo{ID: 1, Name: ast.NewCIStr("idx_c"), Columns: idxCol, State: model.StatePublic}
+	fullText := &model.IndexInfo{
+		ID: 2, Name: ast.NewCIStr("ft_c"), Columns: idxCol, State: model.StatePublic, Tp: ast.IndexTypeFulltext,
+		FullTextInfo: &model.FullTextIndexInfo{ParserType: ast.FullTextParserTypeStandardV1, MetadataOnly: true},
+	}
+	tblInfo := &model.TableInfo{Columns: []*model.ColumnInfo{col}, Indices: []*model.IndexInfo{plain, fullText}}
+
+	remain, drop := common.GetDropIndexInfos(tblInfo)
+	require.Equal(t, []*model.IndexInfo{fullText}, remain)
+	require.Equal(t, []*model.IndexInfo{plain}, drop)
 }
 
 func TestSkipReadRowCount(t *testing.T) {

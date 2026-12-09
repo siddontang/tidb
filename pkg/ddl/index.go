@@ -626,9 +626,26 @@ func buildInvertedInfoWithCheck(indexPartSpecifications []*ast.IndexPartSpecific
 	return model.FieldTypeToInvertedIndexInfo(colInfo.FieldType, colInfo.ID), nil
 }
 
-func checkFullTextSupportedInStarter() error {
-	if !deploymode.IsStarter() {
-		return dbterror.ErrUnsupportedAddColumnarIndex.FastGen("FULLTEXT index is only supported in starter deployment mode")
+// isMetadataOnlyFullTextIndex reports whether a new index of the given type is
+// a metadata-only FULLTEXT index. Outside Starter deployment mode there is no
+// full-text engine (TiCI), so a FULLTEXT index is accepted for MySQL
+// compatibility but only kept as metadata: it is never backfilled, DML does
+// not maintain it like any columnar index, the planner never uses it as an
+// access path, and MATCH ... AGAINST is evaluated row by row in TiDB.
+func isMetadataOnlyFullTextIndex(columnarIndexType model.ColumnarIndexType) bool {
+	return columnarIndexType == model.ColumnarIndexTypeFulltext && !deploymode.IsStarter()
+}
+
+// checkTableTypeForMetadataOnlyFullTextIndex is checkTableTypeForColumnarIndex
+// for metadata-only FULLTEXT indexes, which need no TiFlash replica.
+// Temporary tables are accepted because there is no index data to keep.
+func checkTableTypeForMetadataOnlyFullTextIndex(tblInfo *model.TableInfo) error {
+	if tblInfo.TableCacheStatusType != model.TableCacheStatusDisable {
+		return dbterror.ErrOptOnCacheTable.GenWithStackByArgs("create fulltext index")
+	}
+	if tblInfo.GetPartitionInfo() != nil {
+		// Like InnoDB, which does not support FULLTEXT indexes on partitioned tables.
+		return dbterror.ErrUnsupportedAddColumnarIndex.FastGenByArgs("unsupported partition table")
 	}
 	return nil
 }
@@ -639,9 +656,7 @@ func buildFullTextInfoWithCheck(
 	indexOption *ast.IndexOption,
 	tblInfo *model.TableInfo,
 ) (*ast.FullTextIndexInfo, error) {
-	if err := checkFullTextSupportedInStarter(); err != nil {
-		return nil, err
-	}
+	metadataOnly := isMetadataOnlyFullTextIndex(model.ColumnarIndexTypeFulltext)
 	indexOption.NormalizeLegacyFullTextParserName()
 	if len(fullTextIndexPartSpecifications) == 0 {
 		// Accept callers that only provide the generic, column-only projection.
@@ -717,6 +732,12 @@ func buildFullTextInfoWithCheck(
 			if parserSpec == nil || parserSpec.ParserType == ast.FullTextParserTypeInvalid {
 				return nil, dbterror.ErrUnsupportedAddColumnarIndex.FastGenByArgs("fulltext index must specify a valid parser")
 			}
+			if metadataOnly && parserSpec.ParserType != ast.FullTextParserTypeStandardV1 {
+				// MATCH ... AGAINST is evaluated with the InnoDB built-in
+				// parser rules, which only the STANDARD parser stands for.
+				return nil, dbterror.ErrUnsupportedAddColumnarIndex.FastGenByArgs(fmt.Sprintf(
+					"fulltext parser %s is only supported in starter deployment mode", parserSpec.ParserType.SQLName()))
+			}
 			if err := checkFullTextParserColumnType(colInfo, parserSpec.ParserType); err != nil {
 				return nil, err
 			}
@@ -740,7 +761,7 @@ func buildFullTextInfoWithCheck(
 		}
 	}
 
-	info := &ast.FullTextIndexInfo{IndexFields: indexFields}
+	info := &ast.FullTextIndexInfo{IndexFields: indexFields, MetadataOnly: metadataOnly}
 	if !hasColumnParserSpecs {
 		info.ParserType = sharedParser.ParserType
 	}
@@ -1135,9 +1156,6 @@ func (w *worker) onCreateColumnarIndex(jobCtx *jobContext, job *model.Job) (ver 
 	if err != nil {
 		return ver, errors.Trace(err)
 	}
-	if err := checkTableTypeForColumnarIndex(tblInfo); err != nil {
-		return ver, errors.Trace(err)
-	}
 
 	args, err := model.GetModifyIndexArgs(job)
 	if err != nil {
@@ -1146,6 +1164,12 @@ func (w *worker) onCreateColumnarIndex(jobCtx *jobContext, job *model.Job) (ver 
 	}
 	a := args.IndexArgs[0]
 	columnarIndexType := a.GetColumnarIndexType()
+	if isMetadataOnlyFullTextIndex(columnarIndexType) {
+		return w.onCreateMetadataOnlyFullTextIndex(jobCtx, job, tblInfo, a)
+	}
+	if err := checkTableTypeForColumnarIndex(tblInfo); err != nil {
+		return ver, errors.Trace(err)
+	}
 	if columnarIndexType == model.ColumnarIndexTypeVector {
 		a.IndexPartSpecifications[0].Expr, err = generatedexpr.ParseExpression(a.FuncExpr)
 		if err != nil {
@@ -1251,6 +1275,62 @@ func (w *worker) onCreateColumnarIndex(jobCtx *jobContext, job *model.Job) (ver 
 		err = dbterror.ErrInvalidDDLState.GenWithStackByArgs("index", indexInfo.State)
 	}
 
+	return ver, errors.Trace(err)
+}
+
+// onCreateMetadataOnlyFullTextIndex adds a metadata-only FULLTEXT index (see
+// isMetadataOnlyFullTextIndex). It walks the usual index states so that every
+// TiDB node sees each state, but nothing is written in any of them: DML skips
+// columnar indexes, and there is no backfill and no TiFlash/TiCI build to wait for.
+func (*worker) onCreateMetadataOnlyFullTextIndex(jobCtx *jobContext, job *model.Job, tblInfo *model.TableInfo, a *model.IndexArg) (ver int64, err error) {
+	if err := checkTableTypeForMetadataOnlyFullTextIndex(tblInfo); err != nil {
+		return ver, errors.Trace(err)
+	}
+	indexInfo, err := checkAndBuildIndexInfo(job, tblInfo, model.ColumnarIndexTypeFulltext, false, a)
+	if err != nil {
+		return ver, errors.Trace(err)
+	}
+	originalState := indexInfo.State
+	switch indexInfo.State {
+	case model.StateNone:
+		indexInfo.State = model.StateDeleteOnly
+		ver, err = updateVersionAndTableInfoWithCheck(jobCtx, job, tblInfo, originalState != indexInfo.State)
+		if err != nil {
+			return ver, err
+		}
+		job.SchemaState = model.StateDeleteOnly
+	case model.StateDeleteOnly:
+		indexInfo.State = model.StateWriteOnly
+		ver, err = updateVersionAndTableInfo(jobCtx, job, tblInfo, originalState != indexInfo.State)
+		if err != nil {
+			return ver, err
+		}
+		job.SchemaState = model.StateWriteOnly
+	case model.StateWriteOnly:
+		indexInfo.State = model.StateWriteReorganization
+		ver, err = updateVersionAndTableInfo(jobCtx, job, tblInfo, originalState != indexInfo.State)
+		if err != nil {
+			return ver, err
+		}
+		job.SchemaState = model.StateWriteReorganization
+	case model.StateWriteReorganization:
+		if job.IsCancelling() {
+			return convertAddIdxJob2RollbackJob(jobCtx, job, tblInfo, []*model.IndexInfo{indexInfo}, dbterror.ErrCancelledDDLJob)
+		}
+		indexInfo.State = model.StatePublic
+		ver, err = updateVersionAndTableInfo(jobCtx, job, tblInfo, originalState != indexInfo.State)
+		if err != nil {
+			return ver, errors.Trace(err)
+		}
+		job.FillFinishedArgs(&model.ModifyIndexArgs{
+			IndexArgs:    []*model.IndexArg{{IndexID: indexInfo.ID}},
+			PartitionIDs: getPartitionIDs(tblInfo),
+			OpType:       model.OpAddIndex,
+		})
+		job.FinishTableJob(model.JobStateDone, model.StatePublic, ver, tblInfo)
+	default:
+		err = dbterror.ErrInvalidDDLState.GenWithStackByArgs("index", indexInfo.State)
+	}
 	return ver, errors.Trace(err)
 }
 
@@ -4529,6 +4609,17 @@ func isColumnarIndexColumn(tblInfo *model.TableInfo, col *model.ColumnInfo) bool
 		}
 	}
 	return false
+}
+
+// onlyMetadataOnlyFullTextIndexesOnColumn reports whether every columnar index
+// covering the column is a metadata-only FULLTEXT index.
+func onlyMetadataOnlyFullTextIndexesOnColumn(tblInfo *model.TableInfo, col *model.ColumnInfo) bool {
+	for _, idx := range FindRelatedIndexesToChange(tblInfo, col.Name) {
+		if idx.IndexInfo.IsColumnarIndex() && !idx.IndexInfo.IsMetadataOnlyFullText() {
+			return false
+		}
+	}
+	return true
 }
 
 // isTempIndex checks whether the index is a temp index created by modify column.

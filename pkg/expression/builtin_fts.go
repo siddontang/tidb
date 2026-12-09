@@ -50,6 +50,14 @@ type ftsMysqlMatchAgainstFunctionClass struct {
 type builtinFtsMysqlMatchAgainstSig struct {
 	baseBuiltinFunc
 	modifier ast.FulltextSearchModifier
+	// compiledQuery memorizes the parsed AGAINST string for the row-by-row
+	// evaluation used outside Starter deployment mode.
+	compiledQuery builtinFuncCache[ftsCompiledQuery]
+}
+
+type ftsCompiledQuery struct {
+	query *ftsQuery
+	err   error
 }
 
 func (b *builtinFtsMatchWordSig) Clone() builtinFunc {
@@ -170,10 +178,59 @@ func (c *ftsMysqlMatchAgainstFunctionClass) getFunction(ctx BuildContext, args [
 }
 
 func (b *builtinFtsMysqlMatchAgainstSig) evalReal(ctx EvalContext, row chunk.Row) (float64, bool, error) {
+	if !deploymode.IsStarter() {
+		// Outside Starter deployment mode there is no native full-text
+		// engine and FULLTEXT indexes are metadata only, so the planner keeps
+		// MATCH ... AGAINST in TiDB and it is evaluated here row by row.
+		return b.evalWithoutFullTextIndex(ctx, row)
+	}
 	// args[0] is validated to be a *Constant by getFunction; guard defensively
 	// since the sig may be reconstructed via the distsql path without that check.
 	if constArg, ok := b.args[0].(*Constant); ok && constArg.Value.IsNull() {
 		return 0, true, nil
 	}
 	return 0, false, errors.Errorf("cannot use 'MATCH ... AGAINST' outside of fulltext index")
+}
+
+// evalWithoutFullTextIndex evaluates MATCH ... AGAINST with the semantics of
+// the InnoDB built-in full-text parser (see fts_eval.go).
+func (b *builtinFtsMysqlMatchAgainstSig) evalWithoutFullTextIndex(ctx EvalContext, row chunk.Row) (float64, bool, error) {
+	search, isNull, err := b.args[0].EvalString(ctx, row)
+	if err != nil {
+		return 0, true, err
+	}
+	if isNull {
+		// MySQL matches nothing for a NULL search string: the result is 0, not NULL.
+		return 0, false, nil
+	}
+	compile := func() (ftsCompiledQuery, error) {
+		// The words of all matched columns compare by the collation of the
+		// first one, like an InnoDB index whose columns share one collation.
+		q, err := compileFTSQuery(search, b.modifier, b.args[1].GetType(ctx).GetCollate())
+		return ftsCompiledQuery{query: q, err: err}, nil
+	}
+	var compiled ftsCompiledQuery
+	if b.args[0].ConstLevel() >= ConstOnlyInContext {
+		compiled, err = b.compiledQuery.getOrInitCache(ctx, compile)
+	} else {
+		compiled, err = compile()
+	}
+	if err == nil {
+		err = compiled.err
+	}
+	if err != nil {
+		return 0, true, err
+	}
+
+	values := make([]string, 0, len(b.args)-1)
+	for _, arg := range b.args[1:] {
+		val, isNull, err := arg.EvalString(ctx, row)
+		if err != nil {
+			return 0, true, err
+		}
+		if !isNull {
+			values = append(values, val)
+		}
+	}
+	return compiled.query.match(values), false, nil
 }
