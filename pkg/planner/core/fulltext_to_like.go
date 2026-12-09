@@ -26,7 +26,9 @@ import (
 // equivalent ILIKE form for the opaque FTSMysqlMatchAgainst builtin).
 //
 // This is a fallback rewrite since TiDB does not natively support full-text
-// search outside the TiFlash FTS path. The planner only invokes it in
+// search outside the TiFlash FTS path. It is only used in Starter deployment
+// mode; elsewhere MATCH...AGAINST is evaluated row by row in TiDB with MySQL
+// semantics (see matchAgainstToTiDBEvaluation). The planner only invokes it in
 // direct-boolean predicate positions — every ancestor up to the
 // WHERE / HAVING / JOIN ON root must be AND / OR / NOT / parens
 // (see inDirectMatchBooleanContext in expression_rewriter.go). Scoring

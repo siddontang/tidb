@@ -25,6 +25,7 @@ import (
 	"github.com/gogo/protobuf/proto"
 	"github.com/pingcap/errors"
 	"github.com/pingcap/failpoint"
+	"github.com/pingcap/tidb/pkg/config/deploymode"
 	"github.com/pingcap/tidb/pkg/kv"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/charset"
@@ -462,6 +463,12 @@ func scalarExprSupportedByFlash(ctx EvalContext, function *ScalarFunction) bool 
 		// matchAgainstToBuiltin already rejects them at plan time, but
 		// keeping pushdown self-consistent guards against any future code
 		// path that builds an FTSMysqlMatchAgainst around the planner.
+		//
+		// Outside Starter deployment mode TiFlash has no full-text index to
+		// serve MATCH ... AGAINST; TiDB evaluates it instead (see fts_eval.go).
+		if !deploymode.IsStarter() {
+			return false
+		}
 		sig, ok := function.Function.(*builtinFtsMysqlMatchAgainstSig)
 		return ok && !sig.modifier.IsBooleanMode() && !sig.modifier.WithQueryExpansion()
 	case ast.Grouping: // grouping function for grouping sets identification.

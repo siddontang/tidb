@@ -375,12 +375,9 @@ func TestCancelVariousJobs(t *testing.T) {
 				}
 			}
 		}
-		if !requiresStarterForFullText(tc) {
+		if !requiresStarterForFullText(tc) || kerneltype.IsClassic() {
+			// Classic has no Starter mode; there FULLTEXT indexes are metadata only.
 			runCase()
-			continue
-		}
-		if kerneltype.IsClassic() {
-			t.Logf("skip starter-only FULLTEXT test case %d in classic: %s", j, tc.sql)
 			continue
 		}
 		originalMode := deploymode.Get()

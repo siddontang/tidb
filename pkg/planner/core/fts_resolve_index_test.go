@@ -22,6 +22,7 @@ import (
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/domain"
 	"github.com/pingcap/tidb/pkg/domain/infosync"
+	"github.com/pingcap/tidb/pkg/errno"
 	"github.com/pingcap/tidb/pkg/planner/core"
 	"github.com/pingcap/tidb/pkg/store/mockstore"
 	"github.com/pingcap/tidb/pkg/testkit"
@@ -29,7 +30,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestFTSRequiresStarterMode(t *testing.T) {
+func TestFullTextOutsideStarterMode(t *testing.T) {
 	if kerneltype.IsNextGen() {
 		originDeployMode := deploymode.Get()
 		require.NoError(t, deploymode.Set(deploymode.Premium))
@@ -41,9 +42,42 @@ func TestFTSRequiresStarterMode(t *testing.T) {
 	store := testkit.CreateMockStore(t)
 	tk := testkit.NewTestKit(t, store)
 	tk.MustExec("use test")
-	tk.MustContainErrMsg("create table fts_blocked(id int primary key, title text, fulltext key ft_title(title))", "FULLTEXT index is only supported in starter deployment mode")
-	tk.MustExec("create table fts_t(id int primary key, title text)")
-	tk.MustContainErrMsg("alter table fts_t add fulltext index ft_title(title)", "FULLTEXT index is only supported in starter deployment mode")
+	// FULLTEXT DDL is accepted as metadata only (see TestMetadataOnlyFullTextIndex in pkg/ddl).
+	tk.MustExec("create table fts_t(id int primary key, title varchar(200), body text, fulltext key ft_title(title)) collate utf8mb4_general_ci")
+	tk.MustExec("alter table fts_t add fulltext index ft_title_body(title, body)")
+	tk.MustExec(`insert into fts_t values
+		(1, 'first-page@woo.test', 'customer email'),
+		(2, 'first page woo test', null),
+		(3, 'page first', 'woo test'),
+		(4, 'Hello World', 'concatenate category'),
+		(5, 'hello there', 'cat dog')`)
+
+	// The index is never an access path; MATCH ... AGAINST stays in TiDB.
+	tk.MustHavePlan("select id from fts_t where match(title) against('hello' in boolean mode)", "TableFullScan")
+	tk.MustNotHavePlan("select id from fts_t where match(title) against('hello' in boolean mode)", "IndexReader")
+	tk.MustNotHavePlan("select id from fts_t where match(title) against('hello' in boolean mode)", "tiflash")
+	tk.MustQuery("select id from fts_t use index(ft_title) where id = 1").Check(testkit.Rows("1"))
+
+	// MySQL InnoDB semantics: word boundaries, phrases, operators, prefixes.
+	check := func(against string, ids ...string) {
+		tk.MustQuery("select id from fts_t where match(title, body) against(? in boolean mode) order by id", against).Check(testkit.Rows(ids...))
+	}
+	check(`"first-page@woo.test"`, "1", "2")
+	check(`"first page"`, "1", "2")
+	check(`+first +page -"woo test"`)
+	check(`+first +page -woo`)
+	check(`first-page`)
+	check(`cat`, "5")
+	check(`cat*`, "4", "5")
+	check(`+hello -world`, "5")
+	check(`hel*`, "4", "5")
+	check(`+(cat dog) -hello`)
+	tk.MustQuery("select id from fts_t where match(title) against('hello world') order by id").Check(testkit.Rows("4", "5"))
+	tk.MustQuery("select id, (match(title) against('hello' in boolean mode)) > 0 from fts_t order by id").Check(
+		testkit.Rows("1 0", "2 0", "3 0", "4 1", "5 1"))
+	tk.MustGetErrCode("select id from fts_t where match(title) against('++hello' in boolean mode)", errno.ErrParse)
+	tk.MustGetErrCode("select id from fts_t where match(title) against('hello' with query expansion)", errno.ErrNotSupportedYet)
+
 	tk.MustContainErrMsg("explain select * from fts_t where fts_match_word('hello', title)", "FTS_MATCH_WORD() is only supported in starter deployment mode")
 }
 

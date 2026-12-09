@@ -123,6 +123,16 @@ func TestTableHasPublicFTSIndexOnColumn(t *testing.T) {
 			column:   "title",
 			expected: true,
 		},
+		{
+			name: "metadata-only FTS index on the column",
+			indices: []*model.IndexInfo{func() *model.IndexInfo {
+				idx := ftsIdx("ft_title", "title", model.StatePublic)
+				idx.FullTextInfo.MetadataOnly = true
+				return idx
+			}()},
+			column:   "title",
+			expected: false,
+		},
 	}
 
 	for _, tt := range tests {

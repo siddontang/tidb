@@ -22,6 +22,7 @@ import (
 	"strings"
 
 	"github.com/pingcap/errors"
+	"github.com/pingcap/tidb/pkg/config/deploymode"
 	"github.com/pingcap/tidb/pkg/expression"
 	"github.com/pingcap/tidb/pkg/expression/aggregation"
 	"github.com/pingcap/tidb/pkg/expression/exprctx"
@@ -2817,6 +2818,15 @@ func (er *expressionRewriter) matchAgainstToExpression(v *ast.MatchAgainst) {
 		return
 	}
 
+	if !deploymode.IsStarter() {
+		// Outside Starter deployment mode there is no native full-text engine:
+		// the FTSMysqlMatchAgainst builtin is never pushed down and is
+		// evaluated in TiDB with MySQL's InnoDB semantics, in every clause, so
+		// neither the native-viability tracking nor the LIKE fallback applies.
+		er.matchAgainstToTiDBEvaluation(v, numCols, stackLen)
+		return
+	}
+
 	// Default behavior (Alt-disabled or Alt-enabled round 1) is to emit the
 	// native FTSMysqlMatchAgainst builtin. The alternative-rounds driver flips
 	// AlternativeLogicalPlanFTSLikeFallback to true and re-runs the build
@@ -2944,7 +2954,9 @@ func ftsModifierAllowsNativePushdown(modifier ast.FulltextSearchModifier) bool {
 // viable.
 func tableHasPublicFTSIndexOnColumn(tblInfo *model.TableInfo, columnNameL string) bool {
 	for _, idx := range tblInfo.Indices {
-		if idx.FullTextInfo == nil || !idx.IsPublic() {
+		// A metadata-only FULLTEXT index (created outside Starter deployment
+		// mode) has no data for the native path to read.
+		if idx.FullTextInfo == nil || idx.FullTextInfo.MetadataOnly || !idx.IsPublic() {
 			continue
 		}
 		if idx.FindColumnByName(columnNameL) != nil {
@@ -2952,6 +2964,24 @@ func tableHasPublicFTSIndexOnColumn(tblInfo *model.TableInfo, columnNameL string
 		}
 	}
 	return false
+}
+
+// matchAgainstToTiDBEvaluation converts MATCH...AGAINST to the
+// FTSMysqlMatchAgainst builtin evaluated row by row in TiDB, which is how
+// MATCH...AGAINST runs outside Starter deployment mode.
+func (er *expressionRewriter) matchAgainstToTiDBEvaluation(v *ast.MatchAgainst, numCols, stackLen int) {
+	// Report an invalid search string at plan time, as MySQL does even when
+	// no row is read. A mutable AGAINST value is checked at execution.
+	search := ""
+	if c, ok := er.ctxStack[stackLen-1].(*expression.Constant); ok && !expression.MaybeOverOptimized4PlanCache(er.sctx, c) &&
+		c.Value.Kind() == types.KindString {
+		search = c.Value.GetString()
+	}
+	if err := expression.ValidateFTSSearchStringForTiDBEvaluation(search, v.Modifier); err != nil {
+		er.err = err
+		return
+	}
+	er.buildMatchAgainstBuiltin(v, numCols, stackLen)
 }
 
 // matchAgainstToBuiltin converts MATCH...AGAINST to the FTSMysqlMatchAgainst
@@ -2972,7 +3002,10 @@ func (er *expressionRewriter) matchAgainstToBuiltin(v *ast.MatchAgainst, numCols
 			"MATCH...AGAINST with this modifier on the native FTS path (modifier is not carried through pushdown to TiFlash)")
 		return
 	}
+	er.buildMatchAgainstBuiltin(v, numCols, stackLen)
+}
 
+func (er *expressionRewriter) buildMatchAgainstBuiltin(v *ast.MatchAgainst, numCols, stackLen int) {
 	against := er.ctxStack[stackLen-1]
 	cols := er.ctxStack[stackLen-numCols-1 : stackLen-1]
 

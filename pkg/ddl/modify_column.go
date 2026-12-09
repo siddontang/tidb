@@ -2297,7 +2297,11 @@ func buildModifyColumnJob(ctx context.Context, sctx sessionctx.Context, is infos
 		if err = isGeneratedRelatedColumn(t.Meta(), newCol.ColumnInfo, col.ColumnInfo); err != nil {
 			return nil, errors.Trace(err)
 		}
-		if isColumnarIndexColumn(t.Meta(), col.ColumnInfo) {
+		// A change that keeps the column data needs no columnar index rebuild,
+		// which is enough for metadata-only FULLTEXT indexes; the job worker
+		// still rejects data reorganization for any columnar index.
+		keepsData := change != model.ModifyTypeReorg && change != model.ModifyTypeIndexReorg
+		if isColumnarIndexColumn(t.Meta(), col.ColumnInfo) && !(keepsData && onlyMetadataOnlyFullTextIndexesOnColumn(t.Meta(), col.ColumnInfo)) {
 			return nil, dbterror.ErrUnsupportedModifyColumn.GenWithStackByArgs("columnar indexes on the column")
 		}
 		// new col's origin default value be the same as the new default value.
