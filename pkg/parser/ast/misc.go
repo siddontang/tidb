@@ -1645,6 +1645,49 @@ func (n *SetStmt) SecureText() string {
 	return sb.String()
 }
 
+// SignalStmt raises a condition with a user-specified SQLSTATE.
+type SignalStmt struct {
+	stmtNode
+	SQLState string
+	Items    []*VariableAssignment
+}
+
+// Restore implements Node.Restore.
+func (n *SignalStmt) Restore(ctx *format.RestoreCtx) error {
+	ctx.WriteKeyWord("SIGNAL SQLSTATE ")
+	ctx.WriteString(n.SQLState)
+	for i, item := range n.Items {
+		if i == 0 {
+			ctx.WriteKeyWord(" SET ")
+		} else {
+			ctx.WritePlain(", ")
+		}
+		ctx.WriteKeyWord(item.Name)
+		ctx.WritePlain(" = ")
+		if err := item.Value.Restore(ctx); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Accept implements Node Accept interface.
+func (n *SignalStmt) Accept(v Visitor) (Node, bool) {
+	newNode, skipChildren := v.Enter(n)
+	if skipChildren {
+		return v.Leave(newNode)
+	}
+	n = newNode.(*SignalStmt)
+	for i, val := range n.Items {
+		node, ok := val.Accept(v)
+		if !ok {
+			return n, false
+		}
+		n.Items[i] = node.(*VariableAssignment)
+	}
+	return v.Leave(n)
+}
+
 // SetConfigStmt is the statement to set cluster configs.
 type SetConfigStmt struct {
 	stmtNode

@@ -1753,6 +1753,9 @@ func (cc *clientConn) writeError(ctx context.Context, e error) error {
 	} else {
 		e := errors.Cause(originErr)
 		switch y := e.(type) {
+		case *mysql.SignalCondition:
+			condition := y.SQLError
+			m = &condition
 		case *terror.Error:
 			m = terror.ToSQLError(y)
 		default:

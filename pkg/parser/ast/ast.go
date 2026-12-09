@@ -197,6 +197,8 @@ func GetStmtLabel(stmtNode StmtNode) string {
 		return "Begin"
 	case *CommitStmt:
 		return "Commit"
+	case *SignalStmt:
+		return "Signal"
 	case *CompactTableStmt:
 		return "CompactTable"
 	case *CreateDatabaseStmt:

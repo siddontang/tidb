@@ -30,7 +30,22 @@ import (
 	"github.com/pingcap/tidb/pkg/parser/types"
 )
 
+func validSignalSQLState(state string) bool {
+	if len(state) != 5 || state[:2] == "00" {
+		return false
+	}
+	for _, c := range state {
+		if !(c >= '0' && c <= '9' || c >= 'A' && c <= 'Z') {
+			return false
+		}
+	}
+	return true
+}
+
 var (
+	ErrBadSQLState  = terror.ClassParser.NewStd(mysql.ErrSpBadSQLstate)
+	ErrDupSignalSet = terror.ClassParser.NewStd(mysql.ErrDupSignalSet)
+
 	// ErrSyntax returns for sql syntax error.
 	ErrSyntax = terror.ClassParser.NewStd(mysql.ErrSyntax)
 	// ErrParse returns for sql parse error.

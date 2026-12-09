@@ -159,6 +159,8 @@ func (e *SimpleExec) Next(ctx context.Context, _ *chunk.Chunk) (err error) {
 	switch x := e.Statement.(type) {
 	case *ast.GrantRoleStmt:
 		err = e.executeGrantRole(ctx, x)
+	case *ast.SignalStmt:
+		err = e.executeSignal(x)
 	case *ast.UseStmt:
 		err = e.executeUse(x)
 	case *ast.FlushStmt:
@@ -3589,6 +3591,62 @@ func (e *SimpleExec) autoNewTxn() bool {
 		return true
 	}
 	return false
+}
+
+func (e *SimpleExec) executeSignal(stmt *ast.SignalStmt) error {
+	code := uint16(mysql.ErrSignalException)
+	class := stmt.SQLState[:2]
+	switch class {
+	case "01":
+		code = mysql.ErrSignalWarn
+	case "02":
+		code = mysql.ErrSignalNotFound
+	}
+
+	condition := &mysql.SignalCondition{SQLError: *mysql.NewErr(code)}
+	condition.State = stmt.SQLState
+	vars := e.Ctx().GetSessionVars()
+	for _, item := range stmt.Items {
+		value, err := expression.EvalSimpleAst(e.Ctx().GetExprCtx(), item.Value)
+		if err != nil {
+			return err
+		}
+		if value.IsNull() {
+			return variable.ErrWrongValueForVar.GenWithStackByArgs(item.Name, "NULL")
+		}
+		switch item.Name {
+		case "MYSQL_ERRNO":
+			number, err := value.ToInt64(vars.StmtCtx.TypeCtx())
+			if err != nil || number < 1 || number > math.MaxUint16 {
+				return variable.ErrWrongValueForVar.GenWithStackByArgs(item.Name, fmt.Sprint(value.GetValue()))
+			}
+			condition.Code = uint16(number)
+		case "MESSAGE_TEXT":
+			msg, err := value.ToString()
+			if err != nil {
+				return err
+			}
+			// MySQL limits MESSAGE_TEXT to 128 characters.
+			count := 0
+			for offset := range msg {
+				if count == 128 {
+					if vars.SQLMode.HasStrictMode() {
+						return &mysql.SignalCondition{SQLError: *mysql.NewErr(mysql.ErrCondItemTooLong, item.Name)}
+					}
+					vars.StmtCtx.AppendWarning(&mysql.SignalCondition{SQLError: *mysql.NewErr(mysql.WarnCondItemTruncated, item.Name)})
+					msg = strings.Clone(msg[:offset])
+					break
+				}
+				count++
+			}
+			condition.Message = msg
+		}
+	}
+	if class == "01" {
+		vars.StmtCtx.AppendWarning(condition)
+		return nil
+	}
+	return condition
 }
 
 func (e *SimpleExec) executeShutdown() error {

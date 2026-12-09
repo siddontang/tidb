@@ -37,6 +37,11 @@ func (e *SQLError) Error() string {
 	return fmt.Sprintf("ERROR %d (%s): %s", e.Code, e.State, e.Message)
 }
 
+// SignalCondition carries a SIGNAL statement's SQLSTATE independently of its error code.
+type SignalCondition struct {
+	SQLError
+}
+
 // NewErr generates a SQL error, with an error code and default format specifier defined in MySQLErrName.
 func NewErr(errCode uint16, args ...any) *SQLError {
 	e := &SQLError{Code: errCode}

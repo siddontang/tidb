@@ -9208,3 +9208,13 @@ func TestSplitPartition(t *testing.T) {
 	}
 	RunTest(t, cases, false, false)
 }
+
+func TestStandaloneSignal(t *testing.T) {
+	RunTest(t, []testCase{
+		{"signal sqlstate value '45000'", true, "SIGNAL SQLSTATE '45000'"},
+		{"signal sqlstate '45000' set mysql_errno = 1020, message_text = 'Snapshot conflict'", true, "SIGNAL SQLSTATE '45000' SET MYSQL_ERRNO = 1020, MESSAGE_TEXT = _UTF8MB4'Snapshot conflict'"},
+		{"signal sqlstate '00000'", false, ""},
+		{"signal sqlstate 'abcde'", false, ""},
+		{"signal sqlstate '45000' set message_text='a', message_text='b'", false, ""},
+	}, true, false)
+}

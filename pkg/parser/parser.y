@@ -327,6 +327,7 @@ func mergeFullTextParserParams(dst, src *ast.FullTextParserSpec) string {
 	selectKwd         "SELECT"
 	set               "SET"
 	show              "SHOW"
+	signal            "SIGNAL"
 	smallIntType      "SMALLINT"
 	spatial           "SPATIAL"
 	sql               "SQL"
@@ -591,6 +592,7 @@ func mergeFullTextParserParams(dst, src *ast.FullTextParserSpec) string {
 	member                     "MEMBER"
 	memory                     "MEMORY"
 	merge                      "MERGE"
+	messageText                "MESSAGE_TEXT"
 	microsecond                "MICROSECOND"
 	minute                     "MINUTE"
 	minValue                   "MINVALUE"
@@ -604,6 +606,7 @@ func mergeFullTextParserParams(dst, src *ast.FullTextParserSpec) string {
 	multilingual               "MULTILINGUAL"
 	multiPoint                 "MULTIPOINT"
 	multiPolygon               "MULTIPOLYGON"
+	mysqlErrno                 "MYSQL_ERRNO"
 	names                      "NAMES"
 	national                   "NATIONAL"
 	ncharType                  "NCHAR"
@@ -1088,6 +1091,7 @@ func mergeFullTextParserParams(dst, src *ast.FullTextParserSpec) string {
 	SubSelect                       "Sub Select"
 	StringLiteral                   "text literal"
 	ExpressionOpt                   "Optional expression"
+	SignalValue                     "SIGNAL condition information value"
 	SignedLiteral                   "Literal or NumLiteral with sign"
 	DefaultValueExpr                "DefaultValueExpr(Now or Signed Literal)"
 	NowSymOptionFraction            "NowSym with optional fraction part"
@@ -1142,6 +1146,7 @@ func mergeFullTextParserParams(dst, src *ast.FullTextParserSpec) string {
 	CreateResourceGroupStmt       "CREATE RESOURCE GROUP statement"
 	CreateSequenceStmt            "CREATE SEQUENCE statement"
 	CreateStatisticsStmt          "CREATE STATISTICS statement"
+	SignalStmt                    "SIGNAL statement"
 	DoStmt                        "Do statement"
 	DropDatabaseStmt              "DROP DATABASE statement"
 	DropIndexStmt                 "DROP INDEX statement"
@@ -1385,6 +1390,9 @@ func mergeFullTextParserParams(dst, src *ast.FullTextParserSpec) string {
 	IndexLockAndAlgorithmOpt               "index lock and algorithm"
 	IndexNameAndTypeOpt                    "index name and index type"
 	IndexNameList                          "index name list"
+	SignalItemsOpt                         "Optional SIGNAL condition information items"
+	SignalItems                            "SIGNAL condition information items"
+	SignalItem                             "SIGNAL condition information item"
 	IndexOption                            "Index Option"
 	IndexOptionList                        "Index Option List or empty"
 	IndexType                              "index type"
@@ -6378,6 +6386,61 @@ RefreshCompleteMode:
 		$$ = ast.RefreshMaterializedViewCompleteTypeDeltaApply
 	}
 
+SignalStmt:
+	"SIGNAL" "SQLSTATE" optValue stringLit SignalItemsOpt
+	{
+		if !validSignalSQLState($4) {
+			yylex.AppendError(ErrBadSQLState.GenWithStackByArgs($4))
+			return 1
+		}
+		$$ = &ast.SignalStmt{SQLState: $4, Items: $5.([]*ast.VariableAssignment)}
+	}
+
+SignalItemsOpt:
+	/* empty */
+	{
+		$$ = []*ast.VariableAssignment(nil)
+	}
+|	"SET" SignalItems
+	{
+		$$ = $2
+	}
+
+SignalItems:
+	SignalItem
+	{
+		$$ = []*ast.VariableAssignment{$1.(*ast.VariableAssignment)}
+	}
+|	SignalItems ',' SignalItem
+	{
+		items := $1.([]*ast.VariableAssignment)
+		item := $3.(*ast.VariableAssignment)
+		for _, prev := range items {
+			if prev.Name == item.Name {
+				yylex.AppendError(ErrDupSignalSet.GenWithStackByArgs(item.Name))
+				return 1
+			}
+		}
+		$$ = append(items, item)
+	}
+
+SignalItem:
+	"MYSQL_ERRNO" "=" SignalValue
+	{
+		$$ = &ast.VariableAssignment{Name: "MYSQL_ERRNO", Value: $3}
+	}
+|	"MESSAGE_TEXT" "=" SignalValue
+	{
+		$$ = &ast.VariableAssignment{Name: "MESSAGE_TEXT", Value: $3}
+	}
+
+SignalValue:
+	SignedLiteral
+|	Variable
+	{
+		$$ = $1.(ast.ExprNode)
+	}
+
 /******************************************************************
  * Do statement
  * See https://dev.mysql.com/doc/refman/5.7/en/do.html
@@ -8184,6 +8247,8 @@ Identifier:
 
 UnReservedKeyword:
 	"ACTION"
+|	"MESSAGE_TEXT"
+|	"MYSQL_ERRNO"
 |	"ADD_COLUMNAR_REPLICA_ON_DEMAND"
 |	"ADVISE"
 |	"ASCII"
@@ -14168,6 +14233,7 @@ Statement:
 |	CreateStatisticsStmt
 |	DistributeTableStmt
 |	DoStmt
+|	SignalStmt
 |	RefreshMaterializedViewStmt
 |	DropMaterializedViewStmt
 |	DropMaterializedViewLogStmt

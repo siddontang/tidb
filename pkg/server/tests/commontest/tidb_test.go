@@ -4375,3 +4375,53 @@ func TestMaskingPolicyRoleCacheInvalidation(t *testing.T) {
 	require.Equal(t, version, afterVersion)
 	user.MustQuery("select c from test.masking_role_cache").Check(testkit.Rows("secret"))
 }
+
+func TestStandaloneSignal(t *testing.T) {
+	ts := servertestkit.CreateTidbTestSuite(t)
+	ts.RunTests(t, nil, func(dbt *testkit.DBTestKit) {
+		ctx := context.Background()
+		conn, err := dbt.GetDB().Conn(ctx)
+		require.NoError(t, err)
+		defer conn.Close()
+
+		testserverclient.MustExec(ctx, t, conn, "CREATE TABLE signal_txn (id INT)")
+		testserverclient.MustExec(ctx, t, conn, "BEGIN")
+		testserverclient.MustExec(ctx, t, conn, "INSERT INTO signal_txn VALUES (1)")
+		_, err = conn.ExecContext(ctx, "SIGNAL SQLSTATE '45000' SET MYSQL_ERRNO = 1020, MESSAGE_TEXT = 'Snapshot conflict'")
+		var condition *mysql.MySQLError
+		require.ErrorAs(t, err, &condition)
+		require.Equal(t, uint16(1020), condition.Number)
+		require.Equal(t, "45000", string(condition.SQLState[:]))
+		require.Equal(t, "Snapshot conflict", condition.Message)
+		testserverclient.MustExec(ctx, t, conn, "ROLLBACK")
+		var rows int
+		require.NoError(t, conn.QueryRowContext(ctx, "SELECT COUNT(*) FROM signal_txn").Scan(&rows))
+		require.Zero(t, rows)
+
+		testserverclient.MustExec(ctx, t, conn, "SET @message = 'warning message'")
+		testserverclient.MustExec(ctx, t, conn, "SIGNAL SQLSTATE '01001' SET MESSAGE_TEXT = @message")
+		var level, message string
+		var code int
+		require.NoError(t, conn.QueryRowContext(ctx, "SHOW WARNINGS").Scan(&level, &code, &message))
+		require.Equal(t, "Warning", level)
+		require.Equal(t, 1642, code)
+		require.Equal(t, "warning message", message)
+
+		for _, tc := range []struct {
+			query string
+			code  uint16
+			state string
+		}{
+			{"SIGNAL SQLSTATE '02001'", 1643, "02001"},
+			{"SIGNAL SQLSTATE 'ZZ999'", 1644, "ZZ999"},
+			{"SIGNAL SQLSTATE '45000' SET MYSQL_ERRNO = 65536", 1231, "42000"},
+			{"SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = NULL", 1231, "42000"},
+			{"SIGNAL SQLSTATE '00000'", 1407, "42000"},
+		} {
+			_, err = conn.ExecContext(ctx, tc.query)
+			require.ErrorAs(t, err, &condition, tc.query)
+			require.Equal(t, tc.code, condition.Number, tc.query)
+			require.Equal(t, tc.state, string(condition.SQLState[:]), tc.query)
+		}
+	})
+}
