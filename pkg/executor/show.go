@@ -2300,6 +2300,8 @@ func (e *ShowExec) fetchShowWarnings(errOnly bool) error {
 		}
 		warn := errors.Cause(w.Err)
 		switch x := warn.(type) {
+		case *mysql.SignalCondition:
+			e.appendRow([]any{w.Level, int64(x.Code), x.Message})
 		case *terror.Error:
 			sqlErr := terror.ToSQLError(x)
 			e.appendRow([]any{w.Level, int64(sqlErr.Code), sqlErr.Message})

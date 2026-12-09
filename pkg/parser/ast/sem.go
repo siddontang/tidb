@@ -479,6 +479,8 @@ const (
 	SetSessionStatesCommand = "SET SESSION_STATES"
 	// SetCommand represents SET statement
 	SetCommand = "SET"
+	// SignalCommand represents the SIGNAL statement.
+	SignalCommand = "SIGNAL"
 	// ShutdownCommand represents SHUTDOWN statement
 	ShutdownCommand = "SHUTDOWN"
 	// TraceCommand represents TRACE statement
@@ -1447,3 +1449,6 @@ func (n *ProcedureErrorState) SEMCommand() string {
 func (n *CompareMaterializedViewStmt) SEMCommand() string {
 	return CompareMaterializedViewCommand
 }
+
+// SEMCommand implements StmtNode.SEMCommand.
+func (n *SignalStmt) SEMCommand() string { return SignalCommand }
