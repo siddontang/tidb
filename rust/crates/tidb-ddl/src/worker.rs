@@ -29,7 +29,7 @@ pub use executor::ExecutorStore;
 
 use tidb_ddl_build::partition_reorg::KvTablePartitionReorg;
 use tidb_ddl_build::table_backfill::KvTableBackfill;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
@@ -1147,6 +1147,9 @@ where
         // Go `jobScheduler.runningJobs` and its worker pools: each job runs
         // on a worker of its own, beside jobs on other schema objects.
         let running_jobs = Arc::new(crate::ddl_running_jobs::RunningJobs::new());
+        // Go `jobScheduler.seqAllocator`: the sequence numbers of the jobs
+        // this owner term finishes, shared by its workers.
+        let seq_allocator = Arc::new(AtomicU64::new(0));
         let reorg_cnt = (std::thread::available_parallelism().map_or(1, |n| n.get()) / 4)
             .clamp(1, REORG_WORKER_CNT);
         let reorg_worker_pool = WorkerPool::new(reorg_cnt);
@@ -1265,6 +1268,7 @@ where
                             let region_store = region_store.get().cloned();
                             let auto_ids = auto_ids.get().cloned();
                             let running_jobs = Arc::clone(&running_jobs);
+                            let seq_allocator = Arc::clone(&seq_allocator);
                             let pool = Arc::clone(target_pool);
                             let job_desc = job.to_string();
                             move || {
@@ -1283,6 +1287,7 @@ where
                                         .with_region_store(region_store)
                                         .with_auto_ids(auto_ids)
                                         .with_start_mode(start_mode)
+                                        .with_seq_allocator(&seq_allocator)
                                         .with_owner(Arc::clone(&owner), Arc::clone(&stop));
                                 // Go `getJobRunCtx`: the job context carries
                                 // the submitter's done signal, when this node
@@ -1946,6 +1951,7 @@ where
                         schema_version: job.last_schema_version,
                         created_id,
                         warnings: synced_job_warnings(&job),
+                        sequence_number: job.sequence_number,
                     });
                 }
                 if let Some(error) = job.error.as_ref() {
@@ -4355,6 +4361,8 @@ struct KvTableIndexBackfiller {
     /// owns DDL, and whether its worker was stopped; `None` for a worker
     /// that always owns it.
     owner: Option<(Arc<dyn tidb_owner::Manager>, Arc<AtomicBool>)>,
+    /// Go `w.seqAllocator`.
+    seq_allocator: Arc<AtomicU64>,
 }
 
 impl KvTableIndexBackfiller {
@@ -4369,6 +4377,7 @@ impl KvTableIndexBackfiller {
             auto_ids: None,
             start_mode: crate::StartMode::Normal,
             owner: None,
+            seq_allocator: Arc::default(),
         }
     }
 
@@ -4379,6 +4388,11 @@ impl KvTableIndexBackfiller {
 
     fn with_start_mode(mut self, start_mode: crate::StartMode) -> Self {
         self.start_mode = start_mode;
+        self
+    }
+
+    fn with_seq_allocator(mut self, seq_allocator: &Arc<AtomicU64>) -> Self {
+        self.seq_allocator = Arc::clone(seq_allocator);
         self
     }
 
@@ -4433,6 +4447,10 @@ impl IndexBackfiller for KvTableIndexBackfiller {
 
     fn start_mode(&self) -> crate::StartMode {
         self.start_mode
+    }
+
+    fn seq_allocator(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.seq_allocator)
     }
 
     fn system_row_ids(&self) -> Arc<dyn tidb_table::table_from_meta::TableAutoIds> {

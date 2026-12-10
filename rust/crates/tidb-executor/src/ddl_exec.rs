@@ -1036,8 +1036,9 @@ pub trait DdlExecSession {
     fn ddl_statement_context(&self) -> crate::StmtContext;
     /// The constant-folding warnings the build stashed, onto the statement.
     fn drain_fold_stash(&mut self);
-    /// Go `SessionVars.LastDDLInfo`.
-    fn record_last_ddl_info(&mut self, query: &str);
+    /// Go `recordLastDDLInfo`: `SessionVars.LastDDLInfo` from the finished
+    /// job's query and `SeqNum`.
+    fn record_last_ddl_info(&mut self, query: &str, seq_num: u64);
     /// Appends one warning to the statement.
     fn append_sql_warning(&mut self, warning: tidb_context::SqlWarn);
     /// Go `sessionVars.CurrentDB = ""` after a dropped current database.
@@ -1144,13 +1145,14 @@ pub trait DdlExecSession {
             ClusterDdlReport::Applied {
                 created_id,
                 warnings,
+                sequence_number,
                 ..
-            } => (created_id, true, warnings),
-            ClusterDdlReport::AlreadySatisfied { warnings, .. } => (None, false, warnings),
+            } => (created_id, Some(sequence_number), warnings),
+            ClusterDdlReport::AlreadySatisfied { warnings, .. } => (None, None, warnings),
         };
         self.finish_cluster_ddl_lock_effect(lock_effect, created_id);
-        if applied {
-            self.record_last_ddl_info(sql);
+        if let Some(seq_num) = applied {
+            self.record_last_ddl_info(sql, seq_num);
         }
         for warning in warnings {
             self.append_sql_warning(warning);

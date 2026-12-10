@@ -84,11 +84,6 @@ const CATALOG_CHARSET: &str = "utf8mb4";
 /// The catalog collation paired with [`CATALOG_CHARSET`].
 const CATALOG_COLLATION: &str = "utf8mb4_bin";
 
-// Go's job scheduler owns one process-local atomic sequence allocator shared
-// by all workers. It is intentionally not reconstructed from history after a
-// restart.
-static DDL_HISTORY_SEQUENCE: AtomicU64 = AtomicU64::new(0);
-
 /// A validated `CREATE TABLE` recipe whose final metadata waits for `DBInfo`.
 #[derive(Clone)]
 pub struct CreateTableBuild {
@@ -3195,6 +3190,7 @@ fn plan_persisted_ddl_job_with<S: MetaSnapshot>(
             &mut active,
             start_ts,
             &session,
+            &schema_state.worker.seq_allocator,
         )
         .map(PersistedDdlJobPlan::Step);
     }
@@ -3368,6 +3364,7 @@ fn plan_persisted_ddl_job_with<S: MetaSnapshot>(
             &mut active,
             start_ts,
             &session,
+            &schema_state.worker.seq_allocator,
         )
         .map(PersistedDdlJobPlan::Step);
     }
@@ -3431,6 +3428,7 @@ fn finish_persisted_ddl_job(
     active: &mut tidb_ddl_systable::ddl_job_table::ActiveDdlJob,
     start_ts: u64,
     session: &crate::job_txn::StepSession,
+    seq_allocator: &AtomicU64,
 ) -> Result<PersistedDdlJobStep, DdlPlanError> {
     if active.job.state == JobState::DONE {
         active.job.state = JobState::SYNCED;
@@ -3438,7 +3436,7 @@ fn finish_persisted_ddl_job(
     if let Some(binlog) = active.job.binlog_info.as_ref() {
         binlog.write().finished_ts = start_ts;
     }
-    active.job.sequence_number = DDL_HISTORY_SEQUENCE.fetch_add(1, Ordering::Relaxed) + 1;
+    active.job.sequence_number = seq_allocator.fetch_add(1, Ordering::Relaxed) + 1;
     // Preserve the submitted raw args, including invalid args on cancellation.
     // Completed jobs have a freshly decoded, empty private Args field.
     let encoded = active
@@ -5160,6 +5158,7 @@ pub fn plan_persisted_ddl_job_failure(
     delivered_job: &tidb_model::Job,
     load_error_count_limit: &dyn Fn() -> i64,
     session: &crate::job_txn::StepSession,
+    seq_allocator: &AtomicU64,
 ) -> Result<PersistedDdlJobStep, DdlPlanError> {
     let mut active = tidb_ddl_systable::ddl_job_table::ActiveDdlJob::from_job(delivered_job.clone());
     if active.job.real_start_ts == 0 {
@@ -5187,11 +5186,7 @@ pub fn plan_persisted_ddl_job_failure(
         }
     };
     if active.job.is_cancelled() {
-        return finish_persisted_ddl_job(
-            &mut active,
-            start_ts,
-            session,
-        );
+        return finish_persisted_ddl_job(&mut active, start_ts, session, seq_allocator);
     }
     let mutations = Vec::new();
     update_ddl_job_2_table(session, start_ts, &mut active.job, false)?;

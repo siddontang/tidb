@@ -188,7 +188,7 @@ fn plan_persisted_ddl_job_failure(
     };
     let mut step = tidb_ddl::cluster_ddl::plan_persisted_ddl_job_failure(
         job_id, ts, failure, &state.delivered_job.job.as_ref().unwrap().read(),
-        error_limit, &session,
+        error_limit, &session, &state.worker.seq_allocator,
     )?;
     sessions.append_writes(&mut step.write)?;
     Ok(step)

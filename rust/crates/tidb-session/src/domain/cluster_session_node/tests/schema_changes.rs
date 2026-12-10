@@ -453,6 +453,7 @@ fn ddl_reports_preserve_warning_order_levels_and_statement_lifetime() {
                 schema_version: 12,
                 created_id: None,
                 warnings: notes.clone(),
+                sequence_number: 0,
             }
         } else {
             ClusterDdlReport::AlreadySatisfied {

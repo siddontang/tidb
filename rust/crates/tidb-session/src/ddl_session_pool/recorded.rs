@@ -109,6 +109,7 @@ impl RecordedDdlSession {
                 start_mode: tidb_ddl::StartMode::Normal,
                 step_ctx: Default::default(),
                 advisory_locks: Default::default(),
+                seq_allocator: Default::default(),
             },
         ))
     }

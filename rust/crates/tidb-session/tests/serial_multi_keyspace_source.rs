@@ -1144,6 +1144,73 @@ fn two_keyspaces_run_ddl_with_colliding_ids_at_once() {
     assert!(!jobs[0].is_disjoint(&jobs[1]), "the keyspaces' job IDs do not collide: {jobs:?}");
 }
 
+/// Go `finishDDLJob` (`job_worker.go:454`) and `recordLastDDLInfo`
+/// (`executor.go:7496`): a finished job is numbered by its keyspace's DDL
+/// owner, and `@@tidb_last_ddl_info`'s `seq_num` is the session's own job's
+/// number. Two keyspaces of one node interleave their DDL, one job of which
+/// rolls back (numbered, but recorded by no session): after each statement,
+/// the session's value is its job's `seq_num` in its keyspace's history,
+/// one past its keyspace's previous job. Before, the session took its value
+/// from a process counter of its own, and the history from one process
+/// counter for every keyspace.
+#[test]
+fn each_keyspace_numbers_its_own_ddl_jobs() {
+    if !tidb_config_kerneltype::is_next_gen() {
+        // Multi-keyspace serving is nextgen only.
+        return;
+    }
+    let _modes = ProcessModes::set("ks_a", tidb_config_deploymode::get(), false);
+    let stores = [
+        MockStoreDomain::create_for_keyspace("ks_a").unwrap(),
+        MockStoreDomain::create_for_keyspace("ks_b").unwrap(),
+    ];
+    let mut sessions: Vec<Session> = stores.iter().map(|store| store.new_session().unwrap()).collect();
+    tidb_keyspace::set_multi_keyspace_mode(true);
+    for session in &mut sessions {
+        session.run("use test").unwrap();
+    }
+    let session_seq = |session: &mut Session| -> u64 {
+        let info = row_text(session.run("select @@tidb_last_ddl_info")).remove(0).remove(0);
+        serde_json::from_str::<serde_json::Value>(&info).unwrap()["seq_num"].as_u64().unwrap()
+    };
+    let history_seq = |session: &mut Session, sql: &str| -> u64 {
+        let jobs = row_text(session.run(&format!(
+            "select job_id from information_schema.ddl_jobs where db_name = 'test' and query = '{sql}'"
+        )));
+        assert_eq!(jobs.len(), 1, "{sql}: {jobs:?}");
+        let meta = row_text(session.run(&format!("select job_meta from mysql.tidb_ddl_history where job_id = {}", jobs[0][0])));
+        serde_json::from_str::<serde_json::Value>(&meta[0][0]).unwrap()["seq_num"].as_u64().unwrap()
+    };
+    let mut previous: [Option<u64>; 2] = [None, None];
+    for (index, sql, succeeds) in [
+        (0, "create table seq_t (a int)", true),
+        (1, "create table seq_t (a int)", true),
+        (1, "alter table seq_t add column b int", true),
+        (0, "insert into seq_t values (1), (1)", true),
+        (0, "alter table seq_t add unique index u (a)", false),
+        (1, "alter table seq_t add column c int", true),
+        (0, "alter table seq_t add column b int", true),
+        (1, "create table seq_u (a int)", true),
+        (0, "alter table seq_t add index i (a)", true),
+    ] {
+        let session = &mut sessions[index];
+        let before = session_seq(session);
+        let result = session.run(sql);
+        assert_eq!(result.is_ok(), succeeds, "{index}: {sql}: {result:?}");
+        if sql.starts_with("insert") {
+            continue;
+        }
+        let job = history_seq(session, sql);
+        if let Some(previous) = previous[index] {
+            assert_eq!(job, previous + 1, "{index}: {sql}: one past its keyspace's previous job");
+        }
+        previous[index] = Some(job);
+        let recorded = if succeeds { job } else { before };
+        assert_eq!(session_seq(session), recorded, "{index}: {sql}: the session's own job");
+    }
+    tidb_keyspace::set_multi_keyspace_mode(false);
+}
+
 /// Design §6.8 (phase 3e): two keyspaces of one node read only their own
 /// diagnostics from the process-wide owners. Both run the same statement:
 /// each sees only its own statement-summary rows (current, history,

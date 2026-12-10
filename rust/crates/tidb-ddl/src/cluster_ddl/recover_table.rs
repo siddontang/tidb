@@ -57,6 +57,8 @@ pub struct DdlStepWorker {
             std::collections::HashMap<String, Box<dyn tidb_sessionctx::advisory_lock_state::AdvisoryLockLease>>,
         >,
     >,
+    /// Go `w.seqAllocator`: numbers the jobs this worker finishes.
+    pub seq_allocator: Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl DdlStepWorker {

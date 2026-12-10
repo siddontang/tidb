@@ -229,6 +229,10 @@ pub enum ClusterDdlReport {
         /// Go `job.Warning`: what the change did differently from what was
         /// written, for the caller to raise as a statement warning.
         warnings: Vec<tidb_context::SqlWarn>,
+        /// Go `job.SeqNum`: the finished job's sequence number from its
+        /// DDL owner, which the session reports as `@@tidb_last_ddl_info`'s
+        /// `seq_num`; 0 for a change no finished job reports.
+        sequence_number: u64,
     },
     /// `IF [NOT] EXISTS` was already satisfied, so nothing was written.
     AlreadySatisfied {
@@ -294,6 +298,13 @@ pub trait IndexBackfiller: Sync {
     /// Go `jobCtx.oldDDLCtx.startMode`.
     fn start_mode(&self) -> crate::StartMode {
         crate::StartMode::Normal
+    }
+
+    /// Go `w.seqAllocator`: the sequence numbers of the jobs the worker
+    /// finishes, its DDL's owner scheduler's (`jobScheduler.seqAllocator`,
+    /// one per keyspace's DDL). A worker without one numbers its own.
+    fn seq_allocator(&self) -> Arc<std::sync::atomic::AtomicU64> {
+        Arc::default()
     }
 
     /// Go `jobCtx.store`'s region cache and PD client. `None` for a worker
@@ -892,6 +903,7 @@ pub fn run_persisted_ddl_job<S: StoreClient>(
         start_mode: backfiller.start_mode(),
         step_ctx: Default::default(),
         advisory_locks: Default::default(),
+        seq_allocator: backfiller.seq_allocator(),
     };
     let mut schema_state = crate::cluster_ddl::DdlJobSchemaState::new(
         tidb_vardef::is_mdl_enabled(tidb_config_kerneltype::is_next_gen()), job_w.clone(), worker,
@@ -1513,6 +1525,7 @@ fn commit_cluster_ddl_phase<S: StoreClient>(
     // Go `transitOneJobStep`: `jobCtx.mustRollbackTxnOnError = false`.
     schema_state.worker.step_ctx = Default::default();
     let sess_pool = Arc::clone(&schema_state.worker.sess_pool);
+    let seq_allocator = Arc::clone(&schema_state.worker.seq_allocator);
     let plan = {
         let mut snapshot = SnapshotMetaSnapshot::new(
             transaction
@@ -1626,7 +1639,8 @@ fn commit_cluster_ddl_phase<S: StoreClient>(
             step_ctx: Default::default(),
         };
         let limit = || if refused.is_some() { 0 } else { refresh_ddl_error_count_limit(&*sess_pool, ddl_job_id) };
-        let checkpoint = plan_persisted_ddl_job_failure(ddl_job_id, start_ts, failure, &job, &limit, &session);
+        let checkpoint =
+            plan_persisted_ddl_job_failure(ddl_job_id, start_ts, failure, &job, &limit, &session, &seq_allocator);
         let checkpoint = match checkpoint {
             Ok(checkpoint) => checkpoint,
             Err(error) => {
@@ -1760,6 +1774,7 @@ fn commit_cluster_ddl_phase<S: StoreClient>(
                     schema_version: planned_version,
                     created_id: write.created_id,
                     warnings: write.warnings.clone(),
+                    sequence_number: 0,
                 },
                 persisted_job_terminal,
                 run_error,
