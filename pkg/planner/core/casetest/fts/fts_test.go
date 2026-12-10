@@ -16,6 +16,7 @@ package fts
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -25,14 +26,18 @@ import (
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/domain"
 	"github.com/pingcap/tidb/pkg/domain/infosync"
+	"github.com/pingcap/tidb/pkg/meta/model"
+	"github.com/pingcap/tidb/pkg/planner"
 	"github.com/pingcap/tidb/pkg/planner/core"
 	"github.com/pingcap/tidb/pkg/planner/core/base"
 	"github.com/pingcap/tidb/pkg/planner/core/operator/logicalop"
+	"github.com/pingcap/tidb/pkg/planner/core/operator/physicalop"
 	"github.com/pingcap/tidb/pkg/planner/core/resolve"
 	"github.com/pingcap/tidb/pkg/planner/core/rule"
 	"github.com/pingcap/tidb/pkg/store/mockstore"
 	"github.com/pingcap/tidb/pkg/testkit"
 	"github.com/pingcap/tidb/pkg/testkit/testdata"
+	"github.com/pingcap/tipb/go-tipb"
 	"github.com/stretchr/testify/require"
 )
 
@@ -509,6 +514,99 @@ func TestTiFlashFTSPredicateContracts(t *testing.T) {
 			}
 		}
 	})
+}
+
+// TestTiFlashFTSScoreColumnMatchesQueryType checks the contract between the FTS
+// query type and the output columns of the TiFlash scan: a scored query must
+// output the virtual score column as its last column, and an unscored query
+// must not output it. See https://github.com/pingcap/tidb/issues/74533.
+func TestTiFlashFTSScoreColumnMatchesQueryType(t *testing.T) {
+	setupStarterFTSTest(t)
+	require.NoError(t, failpoint.Enable("github.com/pingcap/tidb/pkg/ddl/MockCheckColumnarIndexProcess", `return(1)`))
+	t.Cleanup(func() {
+		require.NoError(t, failpoint.Disable("github.com/pingcap/tidb/pkg/ddl/MockCheckColumnarIndexProcess"))
+	})
+	store := testkit.CreateMockStoreWithSchemaLease(t, time.Second, mockstore.WithMockTiFlash(2))
+	tk := testkit.NewTestKit(t, store)
+	tiflash := infosync.NewMockTiFlash()
+	infosync.SetMockTiFlash(tiflash)
+	t.Cleanup(func() {
+		tiflash.Lock()
+		tiflash.StatusServer.Close()
+		tiflash.Unlock()
+	})
+	tk.MustExec("use test")
+	tk.MustExec(`create table addr(id bigint unsigned auto_increment primary key, order_id bigint unsigned not null,
+		first_name text, last_name text, city text, key order_id(order_id),
+		fulltext key ft(first_name, last_name, city))`)
+	dom := domain.GetDomain(tk.Session())
+	testkit.SetTiFlashReplica(t, dom, "test", "addr")
+
+	const match = "fts_match_word('smith', first_name, last_name, city)"
+	for _, tc := range []struct {
+		sql    string
+		scored bool
+	}{
+		// The score is not used: the scan must not ask for a scored search.
+		{"select id from addr where " + match + " order by id", false},
+		{"select id from addr where " + match, false},
+		{"select * from addr where " + match, false},
+		{"select count(*) from addr where " + match, false},
+		{"select id, city from addr where " + match + " and order_id > 1", false},
+		// The score is used: the scan outputs it as its last column.
+		{"select id, " + match + " s from addr where " + match + " order by s desc, id", true},
+		{"select id from addr where " + match + " order by " + match + " desc limit 10", true},
+		{"select " + match + ", id from addr where " + match, true},
+	} {
+		ctx := context.Background()
+		stmts, err := tk.Session().Parse(ctx, tc.sql)
+		require.NoError(t, err, tc.sql)
+		node := resolve.NewNodeW(stmts[0])
+		ret := &core.PreprocessorReturn{}
+		require.NoError(t, core.Preprocess(ctx, tk.Session(), node, core.WithPreprocessorReturn(ret)), tc.sql)
+		plan, _, err := planner.Optimize(ctx, tk.Session(), node, ret.InfoSchema)
+		require.NoError(t, err, tc.sql)
+
+		scans := collectFTSTableScans(plan.(base.PhysicalPlan))
+		require.Len(t, scans, 1, tc.sql)
+		scan := scans[0]
+		require.Len(t, scan.UsedColumnarIndexes, 1, tc.sql)
+		queryInfo := scan.UsedColumnarIndexes[0].QueryInfo.GetFtsQueryInfo()
+		require.NotNil(t, queryInfo, tc.sql)
+		scoreOffset := slices.IndexFunc(scan.Columns, func(col *model.ColumnInfo) bool {
+			return col.ID == model.VirtualColFTSScoreID
+		})
+		if tc.scored {
+			require.Equal(t, tipb.FTSQueryType_FTSQueryTypeWithScore, queryInfo.QueryType, tc.sql)
+			require.Equal(t, len(scan.Columns)-1, scoreOffset, tc.sql)
+			require.Equal(t, model.VirtualColFTSScoreID, scan.Schema().Columns[len(scan.Schema().Columns)-1].ID, tc.sql)
+		} else {
+			require.Equal(t, tipb.FTSQueryType_FTSQueryTypeNoScore, queryInfo.QueryType, tc.sql)
+			require.Equal(t, -1, scoreOffset, tc.sql)
+			require.Equal(t, ^uint32(0), queryInfo.GetTopK(), tc.sql)
+		}
+	}
+}
+
+func collectFTSTableScans(plan base.PhysicalPlan) []*physicalop.PhysicalTableScan {
+	var scans []*physicalop.PhysicalTableScan
+	var walk func(base.PhysicalPlan)
+	walk = func(p base.PhysicalPlan) {
+		switch x := p.(type) {
+		case *physicalop.PhysicalTableReader:
+			walk(x.TablePlan)
+			return
+		case *physicalop.PhysicalTableScan:
+			if x.HasFullTextIndexPushDown() {
+				scans = append(scans, x)
+			}
+		}
+		for _, child := range p.Children() {
+			walk(child)
+		}
+	}
+	walk(plan)
+	return scans
 }
 
 func setupStarterFTSTest(t *testing.T) {

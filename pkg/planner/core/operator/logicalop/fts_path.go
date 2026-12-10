@@ -581,6 +581,27 @@ func ftsConditionsOwned(ds *DataSource, matchedCondIndexes intset.FastIntSet) bo
 	return true
 }
 
+// useUnscoredFTSQueryIfScorePruned switches a scored full-text query to an
+// unscored one after column pruning removed the virtual score column. The
+// storage requires a scored query to output the score as the last scan column,
+// and an unscored query not to output it. The score is only computed for a
+// query whose score column is still used by an upper operator.
+func (ds *DataSource) useUnscoredFTSQueryIfScorePruned() {
+	queryInfo := ds.FTSQueryInfo()
+	if queryInfo == nil || queryInfo.QueryType != tipb.FTSQueryType_FTSQueryTypeWithScore {
+		return
+	}
+	if slices.ContainsFunc(ds.Columns, func(col *model.ColumnInfo) bool {
+		return col.ID == model.VirtualColFTSScoreID
+	}) {
+		return
+	}
+	queryInfo.QueryType = tipb.FTSQueryType_FTSQueryTypeNoScore
+	// TopK keeps the best scored rows, so it needs the score.
+	unlimited := ^uint32(0)
+	queryInfo.TopK = &unlimited
+}
+
 // FTSQueryInfo returns the query bound to this DataSource's selected access
 // path. Query ownership follows the path, including clones and alternatives.
 func (ds *DataSource) FTSQueryInfo() *tipb.FTSQueryInfo {
