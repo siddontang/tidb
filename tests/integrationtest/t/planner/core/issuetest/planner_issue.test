@@ -953,3 +953,21 @@ select terms.term_id, terms.name from i74397_tt tt natural join i74397_t as term
 select terms.term_id, count(distinct p.id) from i74397_p p join i74397_tr tr on p.id = tr.object_id join i74397_tt tt using (term_taxonomy_id) join i74397_t as terms using (term_id) where ((select count(1) from i74397_tr x where x.term_taxonomy_id in (16) and x.object_id = p.id) = 0 and p.id not in (select object_id from i74397_tr where term_taxonomy_id in (27))) and terms.term_id in (41, 43) and p.id in (19, 20, 30) group by terms.term_id order by terms.term_id;
 select terms.term_id, (select count(*) from i74397_tr z where z.object_id = p.id) c from i74397_p p join i74397_tr tr on p.id = tr.object_id join i74397_tt tt using (term_taxonomy_id) join i74397_t as terms using (term_id) where (select count(*) from i74397_tr z2 where z2.object_id = p.id) > 1 order by terms.term_id, c;
 drop table i74397_p, i74397_tr, i74397_tt, i74397_t;
+# A subquery that references only a redundant USING/NATURAL column is correlated.
+drop table if exists i74397_a, i74397_b, i74397_c, i74397_d;
+create table i74397_a (k int);
+create table i74397_b (k int);
+create table i74397_c (k int);
+create table i74397_d (k int);
+insert into i74397_a values (1), (2), (3);
+insert into i74397_b values (1), (2);
+insert into i74397_c values (1), (2);
+select a.k from i74397_a a join i74397_b b using (k) where a.k not in (select k from i74397_d) and a.k in (select c.k from i74397_c c where c.k = b.k) order by 1;
+select a.k from i74397_a a join i74397_b b using (k) where a.k in (select c.k from i74397_c c where c.k = b.k) order by 1;
+select a.k from i74397_a a join i74397_b b using (k) where a.k in (select c.k from i74397_c c where c.k = b.k) and a.k in (select c.k from i74397_c c where c.k = b.k + 0) order by 1;
+select a.k from i74397_a a natural join (select k from i74397_b) b where a.k in (select c.k from i74397_c c where c.k = b.k) order by 1;
+select a.k, b.k from i74397_a a left join i74397_b b using (k) where a.k not in (select k from i74397_d) and a.k in (select c.k from i74397_c c where c.k = b.k) order by 1;
+select b.k from i74397_a a right join i74397_b b using (k) where b.k in (select c.k from i74397_c c where c.k = a.k) order by 1;
+select a.k from i74397_a a join i74397_b b using (k) where exists (select /*+ no_decorrelate() */ 1 from i74397_c c where c.k = b.k) order by 1;
+show warnings;
+drop table i74397_a, i74397_b, i74397_c, i74397_d;

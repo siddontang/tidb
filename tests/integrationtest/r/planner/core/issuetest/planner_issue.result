@@ -1346,3 +1346,42 @@ term_id	c
 43	2
 43	2
 drop table i74397_p, i74397_tr, i74397_tt, i74397_t;
+drop table if exists i74397_a, i74397_b, i74397_c, i74397_d;
+create table i74397_a (k int);
+create table i74397_b (k int);
+create table i74397_c (k int);
+create table i74397_d (k int);
+insert into i74397_a values (1), (2), (3);
+insert into i74397_b values (1), (2);
+insert into i74397_c values (1), (2);
+select a.k from i74397_a a join i74397_b b using (k) where a.k not in (select k from i74397_d) and a.k in (select c.k from i74397_c c where c.k = b.k) order by 1;
+k
+1
+2
+select a.k from i74397_a a join i74397_b b using (k) where a.k in (select c.k from i74397_c c where c.k = b.k) order by 1;
+k
+1
+2
+select a.k from i74397_a a join i74397_b b using (k) where a.k in (select c.k from i74397_c c where c.k = b.k) and a.k in (select c.k from i74397_c c where c.k = b.k + 0) order by 1;
+k
+1
+2
+select a.k from i74397_a a natural join (select k from i74397_b) b where a.k in (select c.k from i74397_c c where c.k = b.k) order by 1;
+k
+1
+2
+select a.k, b.k from i74397_a a left join i74397_b b using (k) where a.k not in (select k from i74397_d) and a.k in (select c.k from i74397_c c where c.k = b.k) order by 1;
+k	k
+1	1
+2	2
+select b.k from i74397_a a right join i74397_b b using (k) where b.k in (select c.k from i74397_c c where c.k = a.k) order by 1;
+k
+1
+2
+select a.k from i74397_a a join i74397_b b using (k) where exists (select /*+ no_decorrelate() */ 1 from i74397_c c where c.k = b.k) order by 1;
+k
+1
+2
+show warnings;
+Level	Code	Message
+drop table i74397_a, i74397_b, i74397_c, i74397_d;
