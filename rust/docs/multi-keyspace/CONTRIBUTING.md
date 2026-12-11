@@ -17,14 +17,18 @@ with each other or with the next merge from upstream.
   (`AGENTS.md`, rule 2). One process for many tenants has no Go counterpart:
   there the design document decides. A change that departs from the design
   changes the document in the same pull request.
-- The mode is for development only. It is on when `TIDB_MULTI_KEYSPACE_DEV` is
-  set. With it unset, the node must behave as upstream's node does.
+- The mode is for development only. It needs a node built with the `nextgen`
+  feature, on TiKV, whose configured keyspace is set and is not SYSTEM. It is
+  on when `TIDB_MULTI_KEYSPACE_DEV` is set: a comma-separated list of the
+  extra keyspaces the node may serve beside its configured one. With it unset,
+  the node must behave as upstream's node does.
 
 ## 2. Build and check
 
 ```sh
 cd rust
-cargo build --locked -p tidb-server                      # the binary
+cargo build --locked -p tidb-server                      # the binary (classic kernel)
+cargo build --locked -p tidb-server --features nextgen   # the binary that can serve tenants
 cargo check -p <crate> --tests                           # seconds; run it first
 cargo nextest run -p <crate> --lib -E 'test(<name>)'     # one test while you iterate
 cargo nextest run -p <crate>                             # the crate's suite, before the pull request
@@ -37,11 +41,25 @@ Multi-tenant checks:
 
 - The two-tenant tests are in
   `rust/crates/tidb-session/tests/serial_multi_keyspace_source.rs`
-  (`two_keyspaces_*`, `each_keyspace_*`). They run without a cluster.
+  (`two_keyspaces_*`, `each_keyspace_*`). They belong to the test target
+  `serial`, and each of them returns at once on the classic kernel. So `--lib`
+  does not run them, and without the `nextgen` feature they pass without
+  checking anything. Run them with:
+
+  ```sh
+  cargo nextest run --locked -p tidb-session --features tidb-config/nextgen \
+      --test serial -E 'test(serial_multi_keyspace_source)'
+  ```
+
+  They need no cluster.
 - The live suites need a TiDB X playground with two keyspaces:
-  `rust/scripts/multi-tenant-sql-client.py` and
-  `rust/scripts/multi-tenant-gc-gate.py`. Each file starts with what it needs.
-  `multi-tenant-sql-client.py --self-test` runs offline.
+  `scripts/multi-tenant-sql-client.py` and `scripts/multi-tenant-gc-gate.py`.
+  Each file starts with what it needs. The offline part runs anywhere:
+  `python3 scripts/multi-tenant-sql-client.py --self-test`.
+- nextest runs each test in a process of its own. A test that fails only
+  beside other tests, because they share a process global, shows it under
+  `cargo test -p <crate> --lib <filter> -- --test-threads=8`, not under
+  nextest.
 
 No CI runs on this branch yet. Until it does, the pull request lists the exact
 commands that were run and their results, and what was not run.
@@ -106,10 +124,12 @@ this branch changes in such a file is a possible conflict at the next merge. So:
    atomic or `thread_local` for a value that can differ between tenants. It
    belongs to `KeyspaceRuntime` (design, section 5.2). A value that is one for
    the process is listed in section 5.9 as such.
-2. **No new fallback to the configured keyspace.** New code that needs the
-   tenant and finds none returns an error. It does not use the node's
-   configured keyspace in its place. The fallbacks that exist today are in the
-   design; do not add to them.
+2. **Work that belongs to a tenant uses that tenant's identity.** Code that
+   runs for a session, a store or a job takes the keyspace from it. If the
+   identity is missing, it returns an error; it does not use the node's
+   configured keyspace in its place. Login is the one exception, and it is a
+   routing decision of the design (section 4): an account without a prefix may
+   be routed to a default keyspace that the configuration names.
 3. **Refuse what is not isolated yet.** An operation with no tenant-correct
    implementation fails with `ER_NOT_SUPPORTED_YET` before it changes anything,
    and a test asserts the refusal (design, section 10, phase 2).
@@ -148,7 +168,8 @@ Areas, to keep two people out of the same files:
 - [ ] `cargo build --locked -p tidb-server` passes.
 - [ ] The suites of the changed crates pass; the commands and results are in
       the pull request.
-- [ ] A change that touches tenant state ran the two-tenant tests.
+- [ ] A change that touches tenant state ran the two-tenant tests with the
+      `nextgen` feature (the command in section 2).
 - [ ] No moved or reformatted upstream code, no edit of upstream's records.
 - [ ] Dependency changes and vendored-client changes are not mixed in.
 - [ ] Section 5.9 of the design is updated if an item's status changed.
