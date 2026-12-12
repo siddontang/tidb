@@ -1,3 +1,5 @@
+> **WordPress testing branch** · [Build TiDB, start a local database and try WooCommerce SQL](WORDPRESS.md)
+
 <div align="center">
 <a href='https://www.pingcap.com/?utm_source=github&utm_medium=tidb'>
 <img src="docs/tidb-logo.png" alt="TiDB, a distributed SQL database" height=100></img>
