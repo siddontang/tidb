@@ -4439,6 +4439,7 @@ func (e *executor) collectCollationColumnJobs(ctx sessionctx.Context, ident ast.
 	info := model.NewMultiSchemaInfo()
 	info.CollationSourceID = tb.Meta().ID
 	info.CollationSourceRevision = tb.Meta().Revision
+	info.CollationFKCheck = sv.ForeignKeyChecks
 	is := e.infoCache.GetLatest()
 	for _, col := range tb.Cols() {
 		if !parser_types.HasCharset(&col.FieldType) || col.GetCharset() == cs && col.GetCollate() == co {
