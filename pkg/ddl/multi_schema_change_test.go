@@ -1799,6 +1799,15 @@ func TestMultiSchemaChangeAddColumnAndIndexOnIt(t *testing.T) {
 		tk.MustExec("delete from os where order_id = 3")
 		tk.MustExec("alter table os drop column vg")
 
+		// An expression index that also contains a new column.
+		tk.MustExec("alter table os add column e int default 8, add index ie1 (e, (x + 1)), add index ie2 ((x + 2), e, (x + 3))")
+		tk.MustQuery("select order_id, e from os use index(ie1) where e = 8 and x + 1 = 3").Check(testkit.Rows("2 8"))
+		tk.MustQuery("select order_id, e from os use index(ie2) where x + 2 = 3 and e = 8").Check(testkit.Rows("1 8"))
+		tk.MustGetErrCode("alter table os add column d int default 1, add unique key ((x * 0), d)", errno.ErrDupEntry)
+		tk.MustGetErrCode("select d from os", errno.ErrBadField)
+		tk.MustExec("admin check table os")
+		tk.MustExec("alter table os drop index ie1, drop index ie2")
+
 		// A unique index on a column whose default is duplicated must roll back both changes.
 		tk.MustGetErrCode("alter table os add column d int default 1, add unique key (d)", errno.ErrDupEntry)
 		tk.MustGetErrCode("select d from os", errno.ErrBadField)
@@ -1865,7 +1874,7 @@ func TestMultiSchemaChangeAddColumnAndIndexOnItWithDML(t *testing.T) {
 		t.Run("fastReorg="+strconv.FormatBool(fastReorg), func(t *testing.T) {
 			testMultiSchemaChangeAddColumnAndIndexOnItWithDML(t, fastReorg,
 				"create table t (id int primary key, x int)",
-				"alter table t add column c varchar(20) default 'dft' after id, add index idx_c (c), add unique index idx_xc (x, c, id)")
+				"alter table t add column c varchar(20) default 'dft' after id, add index idx_c (c), add unique index idx_xc (x, c, id), add index idx_ec ((x + 1), c)")
 		})
 		t.Run("primaryKey/fastReorg="+strconv.FormatBool(fastReorg), func(t *testing.T) {
 			testMultiSchemaChangeAddColumnAndIndexOnItWithDML(t, fastReorg,
@@ -1952,4 +1961,41 @@ func TestMultiSchemaChangeAddColumnAndIndexOnItCancelled(t *testing.T) {
 	tk.MustExec("alter table t add column c int default 5, add index idx_c (c), add unique index idx_uc (c, id)")
 	tk.MustQuery("select id, c from t use index(idx_c) where c = 5 order by id").Check(testkit.Rows("1 5", "2 5", "3 5"))
 	tk.MustExec("admin check table t")
+}
+
+func TestMultiSchemaChangeAddColumnAndGlobalIndexOnIt(t *testing.T) {
+	store := testkit.CreateMockStore(t)
+
+	t.Run("index", func(t *testing.T) {
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		tk.MustExec("create table t (a int) partition by hash(a) partitions 3")
+		tk.MustExec("insert into t values (1), (2), (3)")
+		tk.MustExec("alter table t add column c int default 7, add index ic (c) global")
+		tk.MustQuery("show warnings").Check(testkit.Rows())
+		tk.MustQuery("select a from t use index(ic) where c = 7 order by a").Check(testkit.Rows("1", "2", "3"))
+		// A unique index without the partition column must be global.
+		tk.MustGetErrCode("alter table t add column u int, add unique key iu (u)", errno.ErrGlobalIndexNotExplicitlySet)
+		tk.MustExec("alter table t add column u int, add unique key iu (u) global")
+		tk.MustGetErrCode("alter table t add column d int default 1, add unique key (d) global", errno.ErrDupEntry)
+
+		// The warning depends on the definition of the new column.
+		tk.MustExec("alter table t add column s varchar(20) default 'abc' first, add index ics (c, s(2)) global")
+		tk.MustQuery("show warnings").Check(testkit.Rows("Warning 8265 Auto analyze is not effective for index 'ics', need analyze manually"))
+		tk.MustExec("alter table t add column g int as (a + 1) virtual, add index ig (g) global")
+		tk.MustQuery("show warnings").Check(testkit.Rows("Warning 8265 Auto analyze is not effective for index 'ig', need analyze manually"))
+		tk.MustQuery("select a from t use index(ig) where g = 3").Check(testkit.Rows("2"))
+		tk.MustExec("admin check table t")
+	})
+
+	t.Run("primaryKey", func(t *testing.T) {
+		tk := testkit.NewTestKit(t, store)
+		tk.MustExec("use test")
+		tk.MustExec("create table tpk (a int) partition by hash(a) partitions 3")
+		tk.MustExec("insert into tpk values (1), (2), (3)")
+		tk.MustExec("alter table tpk add column c int not null default 7, add primary key (a, c) global")
+		tk.MustQuery("select a, c from tpk use index(primary) where c = 7 order by a").Check(testkit.Rows("1 7", "2 7", "3 7"))
+		tk.MustGetErrCode("insert into tpk values (1, 7)", errno.ErrDupEntry)
+		tk.MustExec("admin check table tpk")
+	})
 }
