@@ -376,8 +376,15 @@ func (index *IndexInfo) IsPublic() bool {
 	return index.State == StatePublic
 }
 
+// IsMetadataOnlyFullText reports whether the index is a FULLTEXT index that
+// only exists as metadata (see ast.FullTextIndexInfo.MetadataOnly).
+func (index *IndexInfo) IsMetadataOnlyFullText() bool {
+	return index.FullTextInfo != nil && index.FullTextInfo.MetadataOnly
+}
+
 // IsColumnarIndex checks whether the index is a columnar index.
 // Columnar index only exists in TiFlash, no actual index data need to be written to KV layer.
+// A metadata-only FULLTEXT index is a columnar index without any data.
 func (index *IndexInfo) IsColumnarIndex() bool {
 	return index.VectorInfo != nil || index.InvertedInfo != nil || index.FullTextInfo != nil
 }

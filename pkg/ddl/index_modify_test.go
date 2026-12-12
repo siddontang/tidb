@@ -27,6 +27,7 @@ import (
 
 	"github.com/pingcap/errors"
 	"github.com/pingcap/tidb/pkg/config"
+	"github.com/pingcap/tidb/pkg/config/deploymode"
 	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/ddl"
 	testddlutil "github.com/pingcap/tidb/pkg/ddl/testutil"
@@ -2036,4 +2037,95 @@ func TestInsertDuplicateBeforeIndexMerge(t *testing.T) {
 	tk.MustExec("create table t (col1 int, col2 int, unique index i1(col1, col2)) PARTITION BY HASH (col1) PARTITIONS 2")
 	tk.MustExec("alter table t add unique index i2(col2) /*T![global_index] GLOBAL */")
 	tk.MustExec("admin check table t")
+}
+
+func TestMetadataOnlyFullTextIndex(t *testing.T) {
+	if kerneltype.IsNextGen() {
+		originDeployMode := deploymode.Get()
+		require.NoError(t, deploymode.Set(deploymode.Premium))
+		defer func() {
+			require.NoError(t, deploymode.Set(originDeployMode))
+		}()
+	}
+	store := testkit.CreateMockStore(t)
+	tk := testkit.NewTestKit(t, store)
+	tk.MustExec("use test")
+
+	// Outside Starter deployment mode FULLTEXT indexes are kept as metadata
+	// only, without a TiFlash replica, a backfill or index data.
+	tk.MustExec("create table t (id int not null, a varchar(255) not null, b text, c blob, " +
+		"primary key (id), key k_a (a(191)), fulltext key fulltext_key (a))")
+	tk.MustExec("insert into t (id, a, b) values (1, 'hello world', 'apple'), (2, 'bye', null)")
+	tk.MustExec("alter table t add fulltext key `key_5` (`a`)")
+	tk.MustExec("create fulltext index ft_ab on t (a, b) with parser standard")
+	tk.MustExec("insert into t (id, a, b) values (3, 'third', 'row')")
+	tk.MustExec("update t set a = 'hello there', b = 'banana' where id = 2")
+	tk.MustExec("delete from t where id = 1")
+	tk.MustExec("admin check table t")
+
+	tbl := external.GetTableByName(t, tk, "test", "t")
+	require.Nil(t, tbl.Meta().TiFlashReplica)
+	fullTextIndexes := 0
+	for _, idx := range tbl.Meta().Indices {
+		if idx.Name.L == "k_a" {
+			require.False(t, idx.IsColumnarIndex())
+			continue
+		}
+		fullTextIndexes++
+		require.True(t, idx.IsMetadataOnlyFullText(), idx.Name.O)
+		require.Equal(t, model.StatePublic, idx.State)
+		require.Equal(t, ast.IndexTypeFulltext, idx.Tp)
+		// DML never writes index data for it.
+		txn, err := store.Begin()
+		require.NoError(t, err)
+		prefix := tablecodec.EncodeTableIndexPrefix(tbl.Meta().ID, idx.ID)
+		it, err := txn.Iter(prefix, prefix.PrefixNext())
+		require.NoError(t, err)
+		require.False(t, it.Valid() && it.Key().HasPrefix(prefix), idx.Name.O)
+		it.Close()
+		require.NoError(t, txn.Rollback())
+	}
+	require.Equal(t, 3, fullTextIndexes)
+
+	// The metadata looks like MySQL's, which WordPress dbDelta compares.
+	tk.MustQuery("show create table t").Check(testkit.Rows("t CREATE TABLE `t` (\n" +
+		"  `id` int(11) NOT NULL,\n" +
+		"  `a` varchar(255) NOT NULL,\n" +
+		"  `b` text DEFAULT NULL,\n" +
+		"  `c` blob DEFAULT NULL,\n" +
+		"  PRIMARY KEY (`id`) /*T![clustered_index] CLUSTERED */,\n" +
+		"  KEY `k_a` (`a`(191)),\n" +
+		"  FULLTEXT KEY `fulltext_key` (`a`),\n" +
+		"  FULLTEXT KEY `key_5` (`a`),\n" +
+		"  FULLTEXT KEY `ft_ab` (`a`,`b`)\n" +
+		") ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin"))
+	// Key_name, Seq_in_index, Column_name, Sub_part, Index_type
+	tk.MustQuery("show index from t where key_name not in ('PRIMARY', 'k_a')").CheckAt([]int{2, 3, 4, 7, 10}, testkit.Rows(
+		"fulltext_key 1 a <nil> FULLTEXT", "key_5 1 a <nil> FULLTEXT", "ft_ab 1 a <nil> FULLTEXT", "ft_ab 2 b <nil> FULLTEXT"))
+	tk.MustQuery("select index_name, seq_in_index, column_name, sub_part, index_type from information_schema.statistics " +
+		"where table_schema = 'test' and table_name = 't' and index_name like 'f%' order by index_name, seq_in_index").Check(testkit.Rows(
+		"ft_ab 1 a <nil> FULLTEXT", "ft_ab 2 b <nil> FULLTEXT", "fulltext_key 1 a <nil> FULLTEXT"))
+	tk.MustQuery("select id from t where match(a, b) against('+hello +banana' in boolean mode)").Check(testkit.Rows("2"))
+
+	// Column changes that keep the data are allowed, data reorganization is not.
+	tk.MustExec("alter table t modify a varchar(300) not null")
+	tk.MustContainErrMsg("alter table t modify a int", "Unsupported modify column: columnar indexes on the column")
+	tk.MustExec("alter table t rename column b to b2")
+	tk.MustExec("alter table t rename index key_5 to key_6")
+	tk.MustExec("create table t_like like t")
+	tk.MustExec("truncate table t")
+	tk.MustExec("drop index key_6 on t")
+	tk.MustExec("alter table t drop index ft_ab")
+	tk.MustExec("admin check table t")
+
+	// Unlike MySQL, temporary tables are accepted: there is no data to keep.
+	tk.MustExec("create temporary table tmp (id int primary key, a text, fulltext key ft_a (a))")
+	tk.MustExec("insert into tmp values (1, 'hello world')")
+	tk.MustQuery("select id from tmp where match(a) against('hello')").Check(testkit.Rows("1"))
+	// Like InnoDB, no FULLTEXT index on partitioned tables.
+	tk.MustContainErrMsg("create table pt (id int, a text, fulltext key (a)) partition by hash(id) partitions 2", "unsupported partition table")
+	tk.MustExec("create table pt (id int, a text) partition by hash(id) partitions 2")
+	tk.MustContainErrMsg("alter table pt add fulltext index ft_a (a)", "unsupported partition table")
+	// Only the STANDARD parser has row-by-row MATCH ... AGAINST semantics.
+	tk.MustContainErrMsg("create table ng (id int, a text, fulltext key (a) with parser ngram)", "fulltext parser NGRAM is only supported in starter deployment mode")
 }

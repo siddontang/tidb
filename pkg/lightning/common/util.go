@@ -493,6 +493,12 @@ loop:
 			remainIndexes = append(remainIndexes, idxInfo)
 			continue
 		}
+		// Columnar indexes (including metadata-only FULLTEXT indexes) have no
+		// KV data to import, and BuildAddIndexSQL cannot re-create them.
+		if idxInfo.IsColumnarIndex() {
+			remainIndexes = append(remainIndexes, idxInfo)
+			continue
+		}
 		// Skip index that contains auto-increment column.
 		// Because auto column must be defined as a key.
 		for _, idxCol := range idxInfo.Columns {

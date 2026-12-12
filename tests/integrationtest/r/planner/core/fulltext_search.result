@@ -1,7 +1,7 @@
 set tidb_cost_model_version=1;
 set @@tidb_opt_enable_alternative_logical_plans=ON;
 drop table if exists articles;
-create table articles (id int primary key, title varchar(200), body text);
+create table articles (id int primary key, title varchar(200), body text) collate utf8mb4_general_ci;
 insert into articles values
 (1, 'MySQL Tutorial', 'This tutorial provides a basic MySQL tutorial'),
 (2, 'How To Use MySQL Well', 'After you went through a MySQL tutorial'),
@@ -32,9 +32,12 @@ id	title
 4	MySQL vs. PostgreSQL
 5	MySQL Security
 select id, title from articles where match(title) against('Optim*' in boolean mode);
-Error 1235 (42000): This version of TiDB doesn't yet support 'MATCH...AGAINST search term 'Optim*' is not supported in the LIKE fallback'
+id	title
+3	Optimizing MySQL
 select id, title from articles where match(title, body) against('"MySQL tutorial"' in boolean mode);
-Error 1235 (42000): This version of TiDB doesn't yet support 'MATCH...AGAINST search term '"MySQL' is not supported in the LIKE fallback'
+id	title
+1	MySQL Tutorial
+2	How To Use MySQL Well
 select id, title from articles where match(title, body) against('+MySQL +database -PostgreSQL' in boolean mode);
 id	title
 5	MySQL Security
@@ -46,7 +49,12 @@ select id, title from articles where match(title) against('');
 id	title
 set @@tidb_opt_enable_alternative_logical_plans=OFF;
 select id, title from articles where match(title) against('MySQL');
-Error 1105 (HY000): cannot use 'MATCH ... AGAINST' outside of fulltext index
+id	title
+1	MySQL Tutorial
+2	How To Use MySQL Well
+3	Optimizing MySQL
+4	MySQL vs. PostgreSQL
+5	MySQL Security
 set @@tidb_opt_enable_alternative_logical_plans=ON;
 select id, title from articles where match(title) against('MySQL');
 id	title
@@ -59,7 +67,7 @@ select id, title from articles where match(title) against('PostgreSQL');
 id	title
 4	MySQL vs. PostgreSQL
 drop table if exists special_chars;
-create table special_chars (id int primary key, content varchar(200));
+create table special_chars (id int primary key, content varchar(200)) collate utf8mb4_general_ci;
 insert into special_chars values
 (1, 'Progress is at 100%'),
 (2, 'Progress is at 50%'),
@@ -67,30 +75,44 @@ insert into special_chars values
 (4, 'Path is C:\\Windows\\System32'),
 (5, 'Normal text without special chars');
 select id, content from special_chars where match(content) against('100%');
-Error 1235 (42000): This version of TiDB doesn't yet support 'MATCH...AGAINST search term '100%' is not supported in the LIKE fallback'
+id	content
+1	Progress is at 100%
 select id, content from special_chars where match(content) against('test_file');
-Error 1235 (42000): This version of TiDB doesn't yet support 'MATCH...AGAINST search term 'test_file' is not supported in the LIKE fallback'
+id	content
+3	File name is test_file.txt
 select id, content from special_chars where match(content) against('C:\\Windows');
-Error 1235 (42000): This version of TiDB doesn't yet support 'MATCH...AGAINST search term 'C:\Windows' is not supported in the LIKE fallback'
+id	content
+4	Path is C:\Windows\System32
 select id, content from special_chars where match(content) against('+100% +Progress' in boolean mode);
-Error 1235 (42000): This version of TiDB doesn't yet support 'MATCH...AGAINST search term '+100%' is not supported in the LIKE fallback'
+id	content
+1	Progress is at 100%
 drop table if exists special_chars;
 select id, title from articles where match(title) against('-PostgreSQL -Security' in boolean mode);
 id	title
 select id, title from articles where match(title) against('"MySQL tutorial' in boolean mode);
-Error 1235 (42000): This version of TiDB doesn't yet support 'MATCH...AGAINST search term '"MySQL' is not supported in the LIKE fallback'
+id	title
+1	MySQL Tutorial
+2	How To Use MySQL Well
+3	Optimizing MySQL
+4	MySQL vs. PostgreSQL
+5	MySQL Security
 select id, title from articles where match(title) against('+MySQL	+tutorial
 -Security' in boolean mode);
 id	title
 1	MySQL Tutorial
 select id, title from articles where match(title) against('+MySQL +* tutorial' in boolean mode);
-Error 1235 (42000): This version of TiDB doesn't yet support 'MATCH...AGAINST search term '+*' is not supported in the LIKE fallback'
+id	title
+1	MySQL Tutorial
 select id, title from articles where match(title) against('+MySQL -PostgreSQL -Security -Well' in boolean mode);
 id	title
 1	MySQL Tutorial
 3	Optimizing MySQL
 select id, title from articles where match(title) against('+MySQL -Security tutorial "How To" Optim*' in boolean mode);
-Error 1235 (42000): This version of TiDB doesn't yet support 'MATCH...AGAINST search term '"How' is not supported in the LIKE fallback'
+id	title
+1	MySQL Tutorial
+2	How To Use MySQL Well
+3	Optimizing MySQL
+4	MySQL vs. PostgreSQL
 select id, title from articles where match(title) against('
 ');
 id	title
@@ -102,11 +124,12 @@ id	title
 4	MySQL vs. PostgreSQL
 5	MySQL Security
 select id, title from articles where match(title) against('+"MySQL Tutorial"' in boolean mode);
-Error 1235 (42000): This version of TiDB doesn't yet support 'MATCH...AGAINST search term '+"MySQL' is not supported in the LIKE fallback'
+id	title
+1	MySQL Tutorial
 select id, title from articles where match(title) against('-"MySQL Tutorial"' in boolean mode);
-Error 1235 (42000): This version of TiDB doesn't yet support 'MATCH...AGAINST search term '-"MySQL' is not supported in the LIKE fallback'
+id	title
 select id, title from articles where match(title) against('+MySQL +"How To" -PostgreSQL' in boolean mode);
-Error 1235 (42000): This version of TiDB doesn't yet support 'MATCH...AGAINST search term '+"How' is not supported in the LIKE fallback'
+id	title
 select id, title from articles where match(title) against('tutorial -Security' in boolean mode);
 id	title
 1	MySQL Tutorial
@@ -115,23 +138,48 @@ id	title
 1	MySQL Tutorial
 4	MySQL vs. PostgreSQL
 select id, title from articles where match(title) against('MySQL, PostgreSQL.');
-Error 1235 (42000): This version of TiDB doesn't yet support 'MATCH...AGAINST search term 'MySQL,' is not supported in the LIKE fallback'
+id	title
+1	MySQL Tutorial
+2	How To Use MySQL Well
+3	Optimizing MySQL
+4	MySQL vs. PostgreSQL
+5	MySQL Security
 select id, title from articles where match(title) against('>MySQL <Security' in boolean mode);
-Error 1235 (42000): This version of TiDB doesn't yet support 'MATCH...AGAINST search term '>MySQL' is not supported in the LIKE fallback'
+id	title
+1	MySQL Tutorial
+2	How To Use MySQL Well
+3	Optimizing MySQL
+4	MySQL vs. PostgreSQL
+5	MySQL Security
 select id, title from articles where match(title) against(NULL);
 id	title
 select id, title from articles where not match(title) against(NULL);
 id	title
+1	MySQL Tutorial
+2	How To Use MySQL Well
+3	Optimizing MySQL
+4	MySQL vs. PostgreSQL
+5	MySQL Security
 select id, title from articles where (match(title) against(NULL));
 id	title
 select id, title from articles where match(title) against('~Security ~PostgreSQL' in boolean mode);
-Error 1235 (42000): This version of TiDB doesn't yet support 'MATCH...AGAINST search term '~Security' is not supported in the LIKE fallback'
+id	title
 select id, title from articles where match(title) against('MySQL' with query expansion);
-Error 1235 (42000): This version of TiDB doesn't yet support 'MATCH...AGAINST WITH QUERY EXPANSION is not supported in the LIKE fallback'
+Error 1235 (42000): This version of TiDB doesn't yet support 'MATCH...AGAINST WITH QUERY EXPANSION without a native full-text index'
 select id, match(title) against('MySQL') as score from articles;
-Error 1105 (HY000): cannot use 'MATCH ... AGAINST' outside of fulltext index
+id	score
+1	0.1
+2	0.1
+3	0.1
+4	0.1
+5	0.1
 select id, title from articles order by match(title) against('MySQL') desc;
-Error 1105 (HY000): cannot use 'MATCH ... AGAINST' outside of fulltext index
+id	title
+1	MySQL Tutorial
+2	How To Use MySQL Well
+3	Optimizing MySQL
+4	MySQL vs. PostgreSQL
+5	MySQL Security
 select id, title from articles group by id, title having match(title) against('PostgreSQL');
 id	title
 4	MySQL vs. PostgreSQL
@@ -158,13 +206,18 @@ id	title
 4	MySQL vs. PostgreSQL
 5	MySQL Security
 select id, title from articles where (match(title) against('MySQL')) is null;
-Error 1105 (HY000): cannot use 'MATCH ... AGAINST' outside of fulltext index
+id	title
 select id, title from articles where (match(title) against('MySQL')) > 0.5;
-Error 1105 (HY000): cannot use 'MATCH ... AGAINST' outside of fulltext index
+id	title
 select id, title from articles where (match(title) against('MySQL')) = 0;
-Error 1105 (HY000): cannot use 'MATCH ... AGAINST' outside of fulltext index
+id	title
 select id, title from articles where (case when match(title) against('MySQL') then 1 else 0 end) = 1;
-Error 1105 (HY000): cannot use 'MATCH ... AGAINST' outside of fulltext index
+id	title
+1	MySQL Tutorial
+2	How To Use MySQL Well
+3	Optimizing MySQL
+4	MySQL vs. PostgreSQL
+5	MySQL Security
 set @@tidb_enable_prepared_plan_cache=1;
 prepare st_fts_lit from 'select id, title from articles where match(title) against(''MySQL'')';
 execute st_fts_lit;
@@ -205,7 +258,7 @@ id	title
 5	MySQL Security
 select @@last_plan_from_cache;
 @@last_plan_from_cache
-0
+1
 set @q='PostgreSQL';
 execute st_fts using @q;
 id	title
@@ -227,14 +280,31 @@ select @@last_plan_from_cache;
 deallocate prepare st_fts_null;
 set @@tidb_enable_prepared_plan_cache=DEFAULT;
 select id, match(title) against('+MySQL' in boolean mode) as score from articles;
-Error 1235 (42000): This version of TiDB doesn't yet support 'MATCH...AGAINST with this modifier on the native FTS path (modifier is not carried through pushdown to TiFlash)'
+id	score
+1	0.1
+2	0.1
+3	0.1
+4	0.1
+5	0.1
 select id, title from articles order by match(title) against('+MySQL' in boolean mode) desc;
-Error 1235 (42000): This version of TiDB doesn't yet support 'MATCH...AGAINST with this modifier on the native FTS path (modifier is not carried through pushdown to TiFlash)'
+id	title
+1	MySQL Tutorial
+2	How To Use MySQL Well
+3	Optimizing MySQL
+4	MySQL vs. PostgreSQL
+5	MySQL Security
 select id, title from articles where (match(title) against('+MySQL' in boolean mode)) is null;
-Error 1235 (42000): This version of TiDB doesn't yet support 'MATCH...AGAINST with this modifier on the native FTS path (modifier is not carried through pushdown to TiFlash)'
+id	title
 set @@tidb_opt_enable_alternative_logical_plans=OFF;
 select id, title from articles where match(title) against('+MySQL' in boolean mode);
-Error 1235 (42000): This version of TiDB doesn't yet support 'MATCH...AGAINST with this modifier on the native FTS path (modifier is not carried through pushdown to TiFlash)'
+id	title
+1	MySQL Tutorial
+2	How To Use MySQL Well
+3	Optimizing MySQL
+4	MySQL vs. PostgreSQL
+5	MySQL Security
 set @@tidb_opt_enable_alternative_logical_plans=ON;
+select id, title from articles where match(title) against('++MySQL' in boolean mode);
+Error 1064 (42000): syntax error, unexpected '+'
 set @@tidb_opt_enable_alternative_logical_plans=OFF;
 drop table if exists articles;

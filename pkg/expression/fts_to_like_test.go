@@ -17,6 +17,8 @@ package expression
 import (
 	"testing"
 
+	"github.com/pingcap/tidb/pkg/config/deploymode"
+	"github.com/pingcap/tidb/pkg/config/kerneltype"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/mysql"
 	"github.com/pingcap/tidb/pkg/types"
@@ -317,6 +319,11 @@ func TestScalarExprSupportedByFlashRejectsNonDefaultFTSModifier(t *testing.T) {
 	// FTSMysqlMatchAgainst as NOT Flash-supported even though the function
 	// name is generally Flash-pushdown-eligible. This is defense in depth on
 	// top of the planner's modifier guard in matchAgainstToBuiltin.
+	if kerneltype.IsNextGen() {
+		previous := deploymode.Get()
+		require.NoError(t, deploymode.Set(deploymode.Starter))
+		t.Cleanup(func() { require.NoError(t, deploymode.Set(previous)) })
+	}
 	ctx := mock.NewContext()
 	naturalMode := ast.FulltextSearchModifier(ast.FulltextSearchModifierNaturalLanguageMode)
 	booleanMode := ast.FulltextSearchModifier(ast.FulltextSearchModifierBooleanMode)
@@ -327,7 +334,9 @@ func TestScalarExprSupportedByFlashRejectsNonDefaultFTSModifier(t *testing.T) {
 		modifier ast.FulltextSearchModifier
 		want     bool
 	}{
-		{"natural-language mode is Flash-supported", naturalMode, true},
+		// Outside Starter deployment mode TiFlash has no full-text index and
+		// TiDB evaluates MATCH ... AGAINST itself.
+		{"natural-language mode is Flash-supported in Starter only", naturalMode, deploymode.IsStarter()},
 		{"boolean mode is not Flash-supported", booleanMode, false},
 		{"with-query-expansion is not Flash-supported", queryExpansion, false},
 	}

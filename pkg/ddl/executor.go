@@ -6028,17 +6028,25 @@ func (e *executor) createColumnarIndex(ctx sessionctx.Context, ti ast.Ident, ind
 	default:
 		return dbterror.ErrUnsupportedIndexType.GenWithStackByArgs(indexOption.Tp)
 	}
-	if columnarIndexType == model.ColumnarIndexTypeFulltext {
-		if err := checkFullTextSupportedInStarter(); err != nil {
+	metadataOnly := isMetadataOnlyFullTextIndex(columnarIndexType)
+	if metadataOnly {
+		if err := checkTableTypeForMetadataOnlyFullTextIndex(tblInfo); err != nil {
 			return errors.Trace(err)
 		}
-	}
-
-	if err := checkTableTypeForColumnarIndex(tblInfo); err != nil {
-		return errors.Trace(err)
-	}
-	if err := checkColumnarStorageEnabled(ctx); err != nil {
-		return wrapColumnarStorageGateForColumnarIndex(err)
+		// JobVersion1 args carry a single index part and no column-level
+		// parsers (see model.IndexArg.getArgsV1); V1 is only in use while some
+		// TiDB node in the cluster is too old to decode V2 jobs.
+		if model.GetJobVerInUse() == model.JobVersion1 &&
+			(len(indexPartSpecifications) > 1 || len(fullTextIndexPartSpecifications) > 0 && len(fullTextIndexPartSpecifications[0].ParserSpecs) > 0) {
+			return dbterror.ErrUnsupportedAddColumnarIndex.FastGenByArgs("multi-column fulltext index requires all TiDB nodes to support DDL job version 2")
+		}
+	} else {
+		if err := checkTableTypeForColumnarIndex(tblInfo); err != nil {
+			return errors.Trace(err)
+		}
+		if err := checkColumnarStorageEnabled(ctx); err != nil {
+			return wrapColumnarStorageGateForColumnarIndex(err)
+		}
 	}
 
 	metaBuildCtx := NewMetaBuildContextWithSctx(ctx)
@@ -6089,9 +6097,8 @@ func (e *executor) createColumnarIndex(ctx sessionctx.Context, ti ast.Ident, ind
 	job.Version = model.GetJobVerInUse()
 	// JobVersion1 args can carry only one index part and no column-level parsers
 	// (see model.IndexArg.getArgsV1), which would silently truncate a multi-column
-	// or column-level-parser FULLTEXT job. FULLTEXT requires Starter/NextGen, where
-	// the job version is always JobVersion2, so this is not reachable today; reject
-	// such statements if FULLTEXT is ever enabled in classic mode.
+	// or column-level-parser FULLTEXT job. Starter always uses JobVersion2, and
+	// metadata-only FULLTEXT statements that V1 cannot carry are rejected above.
 	job.Type = model.ActionAddColumnarIndex
 	// indexPartSpecifications[0].Expr can not be unmarshaled, so we set it to nil.
 	indexPartSpecifications[0].Expr = nil

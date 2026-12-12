@@ -721,11 +721,18 @@ func checkGeneratedColumn(ctx *metabuild.Context, schemaName ast.CIStr, tblInfo 
 }
 
 func checkColumnarIndexIfNeedTiFlashReplica(store kv.Storage, dbName ast.CIStr, tblInfo *model.TableInfo) error {
-	var hasColumnarIndex bool
+	var hasColumnarIndex, hasMetadataOnlyFullTextIndex bool
 	for _, idx := range tblInfo.Indices {
-		if idx.IsColumnarIndex() {
+		if idx.IsMetadataOnlyFullText() {
+			// It has no data anywhere, so it needs no TiFlash replica.
+			hasMetadataOnlyFullTextIndex = true
+		} else if idx.IsColumnarIndex() {
 			hasColumnarIndex = true
-			break
+		}
+	}
+	if hasMetadataOnlyFullTextIndex {
+		if err := checkTableTypeForMetadataOnlyFullTextIndex(tblInfo); err != nil {
+			return errors.Trace(err)
 		}
 	}
 	if !hasColumnarIndex {
