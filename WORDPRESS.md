@@ -4,6 +4,13 @@ The `wordpress` branch combines experimental fixes on TiDB master
 [`a2188e086a`](https://github.com/pingcap/tidb/commit/a2188e086a).
 Use a disposable site with test data. Keep production credentials and data off this server.
 
+> [!WARNING]
+> **Do not change collations on tables with foreign keys on this branch.**
+> If one `ALTER TABLE` drops a foreign key and changes a collation, the constraint can
+> disappear even when the statement fails on a duplicate key.
+> A stricter collation can leave a child row without a matching parent in a self-referencing table.
+> See [TiDB PR #74412](https://github.com/pingcap/tidb/pull/74412).
+
 ## Start a local database
 
 Use Go 1.27.3 or later, Git, Make and a C compiler. The example binds a single TiDB
