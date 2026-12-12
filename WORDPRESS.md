@@ -5,11 +5,14 @@ The `wordpress` branch combines experimental fixes on TiDB master
 Use a disposable site with test data. Keep production credentials and data off this server.
 
 > [!WARNING]
-> **Do not change collations on tables with foreign keys on this branch.**
-> If one `ALTER TABLE` drops a foreign key and changes a collation, the constraint can
-> disappear even when the statement fails on a duplicate key.
-> A stricter collation can leave a child row without a matching parent in a self-referencing table.
-> See [TiDB PR #74412](https://github.com/pingcap/tidb/pull/74412).
+> Keep `foreign_key_checks=1` during [collation changes](https://github.com/pingcap/tidb/pull/74412).
+> TiDB rejects a conversion if a self-referencing foreign key could stop matching its parent,
+> even when MySQL accepts it. Disabling checks can leave rows without a parent.
+>
+> Converting multiple columns in a unique index such as `UNIQUE(a, b)` can report a
+> false duplicate and roll back. On a disposable copy, stop writes and check that the
+> pairs are unique under the target collation before dropping the index, converting
+> the table and recreating the index. Verify the index before resuming writes.
 
 ## Start a local database
 
