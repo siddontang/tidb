@@ -25,6 +25,7 @@ import (
 	"github.com/pingcap/tidb/pkg/meta/model"
 	"github.com/pingcap/tidb/pkg/parser/ast"
 	"github.com/pingcap/tidb/pkg/parser/terror"
+	parser_types "github.com/pingcap/tidb/pkg/parser/types"
 	"github.com/pingcap/tidb/pkg/sessionctx"
 	"github.com/pingcap/tidb/pkg/sessionctx/vardef"
 	"github.com/pingcap/tidb/pkg/sessionctx/variable"
@@ -138,6 +139,18 @@ func onMultiSchemaChange(w *worker, jobCtx *jobContext, job *model.Job) (ver int
 		jobCtx.sharedMultiSchemaVersion = 0
 	}()
 	metaMut := jobCtx.metaMut
+	if info := job.MultiSchemaInfo; info.CollationSourceID != 0 && !job.IsRollingback() {
+		tbl, err := GetTableInfoAndCancelFaultJob(metaMut, job, job.SchemaID)
+		if err != nil {
+			return 0, err
+		}
+		if tbl.ID != info.CollationSourceID || tbl.Revision != info.CollationSourceRevision {
+			job.State = model.JobStateCancelled
+			return 0, dbterror.ErrRunMultiSchemaChanges.GenWithStack("Table definition changed before collation conversion; retry the ALTER TABLE")
+		}
+		info.CollationSourceID = 0
+		info.CollationSourceRevision = 0
+	}
 	if job.MultiSchemaInfo.Revertible {
 		// Handle the rolling back job.
 		if job.IsRollingback() {
@@ -821,6 +834,52 @@ func checkOperateBaseTableDependentMViewMinMaxIndexConstraints(
 	return nil
 }
 
+// checkFKCollationsAfterSubJobs applies the column changes and foreign key drops of all sub-jobs
+// and checks that the remaining and the added foreign keys of the table still have matching
+// charsets and collations.
+func checkFKCollationsAfterSubJobs(info *model.MultiSchemaInfo, is infoschema.InfoSchema, tblInfo *model.TableInfo, dbName string, fkCheck bool) error {
+	newCols := make(map[string]*model.ColumnInfo)
+	droppedFKs := make(map[string]struct{})
+	var addedFKs []*model.FKInfo
+	for _, sub := range info.SubJobs {
+		switch sub.Type {
+		case model.ActionDropForeignKey:
+			if args, ok := sub.JobArgs.(*model.DropForeignKeyArgs); ok {
+				droppedFKs[args.FkName.L] = struct{}{}
+			}
+		case model.ActionAddForeignKey:
+			if args, ok := sub.JobArgs.(*model.AddForeignKeyArgs); ok && args.FkInfo != nil {
+				addedFKs = append(addedFKs, args.FkInfo)
+			}
+		case model.ActionModifyColumn:
+			args, ok := sub.JobArgs.(*model.ModifyColumnArgs)
+			if !ok || args.Column == nil {
+				continue
+			}
+			newCols[args.OldColumnName.L] = args.Column
+		case model.ActionModifyTableCharsetAndCollate:
+			args, ok := sub.JobArgs.(*model.ModifyTableCharsetAndCollateArgs)
+			if !ok || !args.NeedsOverwriteCols {
+				continue
+			}
+			for _, col := range tblInfo.Columns {
+				name := col.Name.L
+				if newCol, ok := newCols[name]; ok {
+					col = newCol
+				}
+				if !parser_types.HasCharset(&col.FieldType) {
+					continue
+				}
+				newCol := col.Clone()
+				newCol.SetCharset(args.ToCharset)
+				newCol.SetCollate(args.ToCollate)
+				newCols[name] = newCol
+			}
+		}
+	}
+	return checkFKCollationsAfterAlter(is, dbName, tblInfo, newCols, droppedFKs, addedFKs, fkCheck)
+}
+
 func checkMultiSchemaInfo(
 	info *model.MultiSchemaInfo,
 	t table.Table,
@@ -839,6 +898,11 @@ func checkMultiSchemaInfo(
 	}
 
 	err = checkOperateDropIndexUseByForeignKey(info, t)
+	if err != nil {
+		return err
+	}
+
+	err = checkFKCollationsAfterSubJobs(info, is, t.Meta(), schemaName.L, sctx.GetSessionVars().ForeignKeyChecks)
 	if err != nil {
 		return err
 	}
