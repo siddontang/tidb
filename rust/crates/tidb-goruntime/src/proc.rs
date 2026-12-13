@@ -609,6 +609,7 @@ struct Shared {
     jobs: tokio::sync::mpsc::UnboundedSender<(Job, usize)>,
     /// Live goroutines [`spawn`] placed here.
     placed: AtomicUsize,
+    arrivals: arrivals::Arrivals,
     /// The share of the last ~10 ms the worker spent running goroutines, in
     /// thousandths.
     busy_permille: std::sync::atomic::AtomicU32,
@@ -729,6 +730,7 @@ fn workers() -> &'static Workers {
                 let shared = Arc::new(Shared {
                     jobs,
                     placed: AtomicUsize::new(0),
+                    arrivals: arrivals::Arrivals::default(),
                     busy_permille: std::sync::atomic::AtomicU32::new(0),
                     measured_at: std::sync::atomic::AtomicU64::new(0),
                 });
@@ -748,11 +750,10 @@ fn workers() -> &'static Workers {
 /// another only when the running ones have more work than they can take
 /// (`wakep`); a goroutine here stays on its worker, so placement does the
 /// same: the first worker with room ([`PACKED_GOROUTINES`] placed, under
-/// [`BUSY_PERMILLE`] busy), else the least busy one. Goroutines that share a
+/// [`BUSY_PERMILLE`] busy), else consider recent placements too. Goroutines on a
 /// busy worker hand off as queue pushes; spread one per worker, every
 /// hand-off would wake a parked thread.
-fn place(workers: &Workers) -> &Arc<Shared> {
-    let now = clock_ms();
+fn place(workers: &Workers, now: u64) -> &Arc<Shared> {
     let load = |shared: &Shared| {
         // No measurement for two windows: the worker ran nothing since.
         if now.saturating_sub(shared.measured_at.load(Ordering::Relaxed)) > 20 {
@@ -761,7 +762,7 @@ fn place(workers: &Workers) -> &Arc<Shared> {
             shared.busy_permille.load(Ordering::Relaxed)
         }
     };
-    workers
+    let target = workers
         .shared
         .iter()
         .find(|shared| shared.placed.load(Ordering::Relaxed) < PACKED_GOROUTINES && load(shared) < BUSY_PERMILLE)
@@ -769,9 +770,11 @@ fn place(workers: &Workers) -> &Arc<Shared> {
             workers
                 .shared
                 .iter()
-                .min_by_key(|shared| (load(shared), shared.placed.load(Ordering::Relaxed)))
+                .min_by_key(|shared| shared.arrivals.rank(now, load(shared), shared.placed.load(Ordering::Relaxed)))
                 .expect("at least one worker")
-        })
+        });
+    target.arrivals.add(now);
+    target
 }
 
 /// Placed goroutines a worker takes before the next one is used.
@@ -792,7 +795,7 @@ where
     F: FnOnce() -> T + Send + 'static,
     T: Send + 'static,
 {
-    let shared = Arc::clone(place(workers()));
+    let shared = Arc::clone(place(workers(), clock_ms()));
     let (job, handle) = with_result(f);
     shared.placed.fetch_add(1, Ordering::Relaxed);
     let home = Arc::clone(&shared);
@@ -1096,3 +1099,7 @@ mod tests {
         assert_eq!(spawn(16 << 20, || depth(10_000)).unwrap().join().unwrap(), 10_000);
     }
 }
+
+mod arrivals;
+#[cfg(test)]
+mod placement_tests;
