@@ -342,7 +342,10 @@ impl Condvar {
 
     /// Go `Cond.Signal`.
     pub fn notify_one(&self) {
-        self.event.notify(1);
+        use event_listener::IntoNotification;
+        // Signal another waiter even if a previously signaled one has
+        // not resumed yet. Plain notify(1) coalesces those two signals.
+        self.event.notify(1.additional());
     }
 
     /// Go `Cond.Broadcast`.
