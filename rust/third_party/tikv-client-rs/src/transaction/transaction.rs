@@ -1370,12 +1370,14 @@ impl<PdC: PdClient> PointGet<PdC> {
             replica_read_config,
             request,
         )
-        .request_source(request_source.to_owned())
-        .priority(priority)
-        .not_fill_cache(not_fill_cache)
-        .isolation_level(isolation_level)
-        .task_id(task_id)
-        .resource_group_tag(resource_group_tag)
+        .point_read_context(
+            request_source.to_owned(),
+            priority,
+            not_fill_cache,
+            isolation_level,
+            task_id,
+            resource_group_tag,
+        )
         .snapshot_read_timeout(read_timeout, SNAPSHOT_READ_TIMEOUT_SHORT)
         .validate_read_timestamp(
             read_timestamp_validator.cloned(),
@@ -1443,12 +1445,14 @@ impl<PdC: PdClient> PointGet<PdC> {
             self.replica_read_config,
             request,
         )
-        .request_source(self.request_source)
-        .priority(self.priority)
-        .not_fill_cache(self.not_fill_cache)
-        .isolation_level(self.isolation_level)
-        .task_id(self.task_id)
-        .resource_group_tag(resource_group_tag)
+        .point_read_context(
+            self.request_source,
+            self.priority,
+            self.not_fill_cache,
+            self.isolation_level,
+            self.task_id,
+            resource_group_tag,
+        )
         .snapshot_read_timeout(self.read_timeout, SNAPSHOT_READ_TIMEOUT_SHORT)
         .validate_read_timestamp(
             self.read_timestamp_validator,
