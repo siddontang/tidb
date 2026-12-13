@@ -430,8 +430,7 @@ impl Session {
             plan_replayer_continues_capture_valid: false,
             routed: false,
             original_table_hints: Vec::new(),
-            binding_sql: String::new(),
-            binding_digest: String::new(),
+            binding: Default::default(),
             kv_exec_counter: Default::default(),
             cop_stats: Arc::new(
                 tidb_executor::statement_cop_stats::StatementCopStats::with_ru_details(Arc::clone(
@@ -750,6 +749,15 @@ impl Session {
     }
 
     pub(crate) fn observe_statement_node(&mut self, stmt: &Stmt, prepared: bool) {
+        self.observe_statement_node_with_template(stmt, prepared, None);
+    }
+
+    pub(crate) fn observe_statement_node_with_template(
+        &mut self,
+        stmt: &Stmt,
+        prepared: bool,
+        retained: Option<&PreparedAst>,
+    ) {
         self.set_request_source(stmt);
         if self.routed_statement_observation_depth != 0
             && self
@@ -805,8 +813,9 @@ impl Session {
                     observation.original_table_hints =
                         tidb_hint::extract_table_hints_from_stmt_node(&handled).0;
                 }
-                (observation.binding_sql, observation.binding_digest) =
-                    tidb_bindinfo::binding::normalize_stmt_for_binding(stmt, &self.vars.current_db);
+                observation.binding = tidb_executor::exec_stmt_observation::SummaryBinding::capture(
+                    stmt, &self.vars.current_db, retained,
+                );
             }
             observation.prepared |= prepared;
             observation.plan_replayer_continues_capture_valid = observation.prepared

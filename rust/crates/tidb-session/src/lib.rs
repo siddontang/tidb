@@ -3461,9 +3461,18 @@ impl Session {
     /// boundary the sandbox refuses stays closed, and the statement's
     /// lifecycle reports the refusal.
     pub fn reset_context_of_prepared_stmt(&mut self, sql: &str, stmt: &Stmt) {
+        self.reset_context_with_template(sql, stmt, None);
+    }
+
+    pub(crate) fn reset_context_with_template(
+        &mut self,
+        sql: &str,
+        stmt: &Stmt,
+        retained: Option<&PreparedAst>,
+    ) {
         self.close_context_of_prepared_stmt();
         if self.begin_statement_execution(sql).is_ok() {
-            self.begin_prepared_statement_boundary(stmt, None);
+            self.begin_prepared_boundary_with_template(stmt, None, retained);
             self.context_of_stmt_reset = true;
             self.statement_boundary_open = true;
         }
