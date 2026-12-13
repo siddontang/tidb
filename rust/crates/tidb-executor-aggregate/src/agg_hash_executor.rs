@@ -23,6 +23,8 @@
 //! `finalConcurrency` final workers that merge and send -- each a thread, as
 //! each is a goroutine in Go, connected by Go's channels.
 
+mod final_stage;
+
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::Arc;
 use tidb_goruntime::sync::Mutex;
@@ -575,43 +577,25 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
                 wait_group.done();
             });
         }
-        // Go `waitPartialWorkerAndCloseOutputChs`: the inputs left in
-        // `inputCh` release their chunks.
-        {
-            let wait_group = Arc::clone(&partial_wait_group);
-            let mem_tracker = Arc::clone(&self.mem_tracker);
-            let stats = self.stats.clone();
-            tidb_goruntime::worker_pool::spawn_lane_detached("hashagg-wait", move || {
-                wait_group.wait();
+        // Go `waitPartialWorkerAndCloseOutputChs`. Only the coordinator
+        // waits for the partial stage. Keep its output sender until the
+        // final workers take over, including during an early Close.
+        let mem_tracker = Arc::clone(&self.mem_tracker);
+        let stats = self.stats.clone();
+        let final_start = Instant::now();
+        tidb_goruntime::worker_pool::spawn_lane_detached("hashagg-wait", move || {
+            recover_hash_agg(&final_output_sender, || {
+                partial_wait_group.wait();
                 while let Ok(input) = input_ch.try_recv() {
                     let _ = mem_tracker.consume(-input.chk.memory_usage());
                 }
-                if let Some(stats) = stats {
+                drop(input_ch);
+                if let Some(stats) = &stats {
                     stats.add_partial_wall_time(partial_start);
                 }
+                final_stage::run(final_workers, stats, final_start);
             });
-        }
-
-        let final_wait_group = WaitGroup::new(final_workers.len());
-        let final_start = Instant::now();
-        for worker in final_workers {
-            let wait_group = Arc::clone(&final_wait_group);
-            let partial_wait_group = Arc::clone(&partial_wait_group);
-            tidb_goruntime::worker_pool::spawn_lane_detached("hashagg-final", move || {
-                // Go: a final worker starts once every partial worker ends.
-                partial_wait_group.wait();
-                worker.run();
-                wait_group.done();
-            });
-        }
-        if let Some(stats) = self.stats.clone() {
-            let wait_group = Arc::clone(&final_wait_group);
-            tidb_goruntime::worker_pool::spawn_lane_detached("hashagg-wait", move || {
-                wait_group.wait();
-                stats.add_final_wall_time(final_start);
-            });
-        }
-        drop(final_output_sender);
+        });
     }
 
     /// Go `parallelExec`.
@@ -916,9 +900,6 @@ impl<C: Columns + Send + Sync + 'static> Executor for HashAggExec<C> {
     }
 
     fn close(&mut self) -> Result<(), ExecError> {
-        if let (Some((source, plan_id)), Some(stats)) = (&self.runtime_stats, self.stats.take()) {
-            source.register_stats(*plan_id, Box::new(stats.snapshot()));
-        }
         if self.is_unparallel_exec {
             self.group_set = StringSetWithMemoryUsage::new(std::iter::empty::<GoString>()).0;
             self.partial_result_map = new_agg_partial_result_mapper();
@@ -942,6 +923,11 @@ impl<C: Columns + Send + Sync + 'static> Executor for HashAggExec<C> {
                 if let Some(child_back) = parallel.child_back.take() {
                     self.child = Some(child_back.recv().expect("the fetcher gives the child back when it ends"));
                 }
+            }
+            // An early Close must drain the final stage before taking
+            // the immutable snapshot of its worker times.
+            if let (Some((source, plan_id)), Some(stats)) = (&self.runtime_stats, self.stats.take()) {
+                source.register_stats(*plan_id, Box::new(stats.snapshot()));
             }
             self.executed = false;
             self.mem_tracker.replace_bytes_used(0)?;
@@ -1385,6 +1371,7 @@ mod finalization_error_tests {
     }
 
     include!("aggregate_wait_test.rs");
+    include!("agg_hash_executor/final_stage_tests.rs");
 
     fn spill_files_in(dir: &std::path::Path) -> usize {
         std::fs::read_dir(dir)
