@@ -130,6 +130,7 @@ mod tests_multi_valued_index;
 mod tests_non_prepared_plan_cache;
 mod tests_nontransactional;
 mod tests_observation_batch;
+mod tests_observation_binding;
 mod tests_outer_join_elimination;
 mod tests_partition;
 mod tests_partition_exchange;

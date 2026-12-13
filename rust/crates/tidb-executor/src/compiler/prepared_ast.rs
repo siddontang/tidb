@@ -152,6 +152,10 @@ impl PreparedAst {
         &self.statement
     }
 
+    pub(crate) fn shared_statement(&self) -> Arc<Stmt> {
+        Arc::clone(&self.statement)
+    }
+
 
     /// The immutable DML plan compiled while the statement was prepared.
     #[must_use]

@@ -394,7 +394,16 @@ impl Session {
         stmt: &Stmt,
         parameters: Option<std::sync::Arc<[Datum]>>,
     ) {
-        self.observe_statement_node(stmt, true);
+        self.begin_prepared_boundary_with_template(stmt, parameters, None);
+    }
+
+    pub(crate) fn begin_prepared_boundary_with_template(
+        &mut self,
+        stmt: &Stmt,
+        parameters: Option<std::sync::Arc<[Datum]>>,
+        retained: Option<&crate::PreparedAst>,
+    ) {
+        self.observe_statement_node_with_template(stmt, true, retained);
         self.prepared_params = parameters;
         // Go's `ResetContextOfStmt` runs once per statement: a binary EXECUTE
         // opened this boundary before its plan-cache lookup.

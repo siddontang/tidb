@@ -27,6 +27,9 @@ use tidb_stmtsummary::statement_summary::{
     EncodedPlanError, StmtExecInfo, StmtExecLazyInfo, StmtSummaryStmtCtx,
 };
 
+mod prepared_binding;
+pub use prepared_binding::SummaryBinding;
+
 pub struct StatementObservation {
     pub sql: String,
     /// Go `stmtNode.Text()` of `sql` ([`Session::statement_text`]), which Go
@@ -50,8 +53,7 @@ pub struct StatementObservation {
     /// after the query-block handler took the view hints out.
     pub original_table_hints: Vec<tidb_ast::Hint>,
     /// Go `ExecStmt.GetBindingSQLAndDigest`.
-    pub binding_sql: String,
-    pub binding_digest: String,
+    pub binding: SummaryBinding,
     pub phases: Arc<Mutex<StatementPhases>>,
     pub kv_exec_counter: tidb_topsql_stmtstats::KvExecCounterHandle,
     /// Go `StmtCtx.ExecDetails`: what the statement's coprocessor responses
@@ -147,8 +149,7 @@ struct LazyStatement {
     binary_plan_enabled: bool,
     plan_digest: String,
     plan_hint: String,
-    binding_sql: String,
-    binding_digest: String,
+    binding: SummaryBinding,
 }
 impl LazyStatement {
     fn rendered(&self) -> &(String, String) {
@@ -173,7 +174,7 @@ impl StmtExecLazyInfo for LazyStatement {
         self.plan_digest.clone()
     }
     fn binding_sql_and_digest(&self) -> (String, String) {
-        (self.binding_sql.clone(), self.binding_digest.clone())
+        self.binding.sql_and_digest()
     }
 }
 
@@ -940,8 +941,7 @@ pub trait ExecStmtObservation: crate::sessionctx::SessionContext {
                     );
                     tidb_hint::restore_optimizer_hints(&hints)
                 },
-                binding_sql: observation.binding_sql.clone(),
-                binding_digest: observation.binding_digest.clone(),
+                binding: observation.binding.clone(),
                 sql: summary_sql,
                 plan_digest: if observation.routed {
                     String::new()
