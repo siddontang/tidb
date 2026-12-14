@@ -49,7 +49,20 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
         }
     }
 
-    pub(super) fn choose_first_row_path(&mut self) -> Result<(), ExecError> {
+    /// Enable lookahead only for a scalar Final SUM over a decimal column.
+    /// The physical builder checks the descriptor before opting in.
+    pub fn enable_single_row_sum(&mut self) {
+        if !self.is_unparallel_exec
+            && !self.has_distinct
+            && self.group_by_items.is_empty()
+            && self.partial_agg_funcs.len() == 1
+            && self.default_val.is_some()
+        {
+            self.lookahead = Some(Lookahead::default());
+        }
+    }
+
+    pub(super) fn choose_single_chunk_path(&mut self) -> Result<(), ExecError> {
         if self.lookahead.is_none() || self.is_unparallel_exec || self.parallel_exec_valid {
             return Ok(());
         }
@@ -64,10 +77,12 @@ impl<C: Columns + Send + Sync + 'static> HashAggExec<C> {
                 break;
             }
             self.mem_tracker.consume(input.memory_usage())?;
-            let full = input.is_full();
+            // Only scalar SUM opts in without grouping keys. More than
+            // one subtotal must retain the parallel merge behavior.
+            let parallel =
+                input.is_full() || (self.group_by_items.is_empty() && input.num_rows() > 1);
             chunks.push(input);
-            // A full batch can start the pipeline without a second read.
-            if full {
+            if parallel {
                 break;
             }
         }

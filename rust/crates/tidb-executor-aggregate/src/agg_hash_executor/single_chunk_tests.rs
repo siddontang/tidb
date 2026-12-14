@@ -14,8 +14,8 @@
 
 use super::{HashAggExec, HashAggExecBuild};
 use std::collections::VecDeque;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use tidb_chunk::chunk::Chunk;
 use tidb_datatype::{Datum, FieldType, FieldTypeCode};
 use tidb_driver_error::ExecError;
@@ -52,7 +52,13 @@ impl Executor for Input {
         }
         if let Some(batch) = self.batches.pop_front() {
             for key in batch {
-                req.append_datum(0, &key.map_or(Datum::Null, Datum::Int));
+                if let Some(value) = key
+                    .filter(|_| self.meta.ret_field_types()[0].code() == FieldTypeCode::NewDecimal)
+                {
+                    req.append_my_decimal(0, &tidb_datatype::MyDecimal::from_int(value));
+                } else {
+                    req.append_datum(0, &key.map_or(Datum::Null, Datum::Int));
+                }
             }
         } else {
             self.eof = true;
@@ -83,17 +89,36 @@ fn grouped(
     rounds: Vec<Batches>,
     fail_once: Option<usize>,
 ) -> (HashAggExec<NoColumns>, Arc<AtomicUsize>) {
-    let mut column = Column::new(1, FieldType::new(FieldTypeCode::LongLong));
+    with_input(rounds, fail_once, false)
+}
+
+fn with_input(
+    rounds: Vec<Batches>,
+    fail_once: Option<usize>,
+    scalar: bool,
+) -> (HashAggExec<NoColumns>, Arc<AtomicUsize>) {
+    let ty = if scalar {
+        FieldTypeCode::NewDecimal
+    } else {
+        FieldTypeCode::LongLong
+    };
+    let mut column = Column::new(1, FieldType::new(ty));
     column.index = 0;
     let meta = || ExecutorMeta::new(Schema::new(vec![column.clone()]), 0, 2, 4);
     let key = Expression::Column(column.clone());
-    let desc = tidb_expression_aggregation::AggFuncDesc::new(
+    let mut desc = tidb_expression_aggregation::AggFuncDesc::new(
         &NoColumns,
-        "firstrow",
+        if scalar { "sum" } else { "firstrow" },
         vec![key.clone()],
         false,
     )
     .unwrap();
+    let default_val = scalar.then(|| {
+        desc.mode = tidb_expression_aggregation::AggFunctionMode::Final;
+        let mut chunk = meta().new_chunk();
+        chunk.append_datum(0, &Datum::Null);
+        chunk
+    });
     let (partial, final_desc) = desc.split(&[0]);
     let reads = Arc::new(AtomicUsize::new(0));
     let child = Input {
@@ -105,14 +130,18 @@ fn grouped(
         fail_once,
     };
     let build = HashAggExecBuild {
-        partial_agg_funcs: vec![
-            tidb_executor_aggfuncs::agg_builder::build(&NoColumns, &partial, 0).unwrap(),
-        ],
-        final_agg_funcs: vec![
-            tidb_executor_aggfuncs::agg_builder::build(&NoColumns, &final_desc, 0).unwrap(),
-        ],
-        group_by_items: vec![key],
-        default_val: None,
+        partial_agg_funcs: vec![tidb_executor_aggfuncs::agg_builder::build(
+            &NoColumns, &partial, 0,
+        )
+        .unwrap()],
+        final_agg_funcs: vec![tidb_executor_aggfuncs::agg_builder::build(
+            &NoColumns,
+            &final_desc,
+            0,
+        )
+        .unwrap()],
+        group_by_items: if scalar { vec![] } else { vec![key] },
+        default_val,
         is_unparallel_exec: false,
         has_distinct: false,
         partial_concurrency: 2,
@@ -127,7 +156,11 @@ fn grouped(
         StatementMemory::default(),
         build,
     );
-    exec.enable_single_chunk_first_row();
+    if scalar {
+        exec.enable_single_row_sum();
+    } else {
+        exec.enable_single_chunk_first_row();
+    }
     (exec, reads)
 }
 
@@ -191,7 +224,10 @@ fn single_chunk_reopens_after_error_or_early_close() {
         exec.open().unwrap();
         let mut output = exec.new_chunk();
         let error = exec.next(&mut output).unwrap_err();
-        assert!(matches!(&error, ExecError::Internal(message) if message == "child read error"), "{error:?}");
+        assert!(
+            matches!(&error, ExecError::Internal(message) if message == "child read error"),
+            "{error:?}"
+        );
         exec.close().unwrap();
         assert_eq!(exec.mem_tracker.bytes_consumed(), 0);
         exec.open().unwrap();
@@ -200,6 +236,49 @@ fn single_chunk_reopens_after_error_or_early_close() {
         exec.close().unwrap();
         exec.open().unwrap();
         assert_eq!(drain(&mut exec), vec![Some(8)]);
+        exec.close().unwrap();
+        assert_eq!(exec.mem_tracker.bytes_consumed(), 0);
+    }
+}
+
+#[test]
+fn single_row_sum_requires_eof_and_replays_every_subtotal() {
+    let cases = [
+        (vec![vec![Some(9)]], true, Some(9)),
+        (vec![vec![Some(7), Some(-2)]], false, Some(5)),
+        (vec![], true, None),
+        (
+            vec![vec![Some(8)], vec![Some(-4)], vec![Some(2)]],
+            false,
+            Some(6),
+        ),
+        (vec![vec![None]], true, None),
+    ];
+    let mut rounds = vec![vec![vec![Some(9)]]];
+    rounds.extend(cases.iter().map(|(rows, _, _)| rows.clone()));
+    let (mut exec, reads) = with_input(rounds, Some(1), true);
+    let mut out = exec.new_chunk();
+    exec.open().unwrap();
+    let err = exec.next(&mut out).unwrap_err();
+    assert!(matches!(err, ExecError::Internal(message) if message == "child read error"));
+    assert_eq!(out.num_rows(), 0);
+    exec.close().unwrap();
+    assert_eq!(exec.mem_tracker.bytes_consumed(), 0);
+    for (rows, serial, expected) in cases {
+        exec.open().unwrap();
+        exec.next(&mut out).unwrap();
+        assert_eq!(out.num_rows(), 1);
+        let row = out.get_row(0);
+        assert_eq!(row.is_null(0), expected.is_none());
+        if let Some(value) = expected {
+            let decimal = tidb_datatype::MyDecimal::from_int(value);
+            assert!(row.get_my_decimal(0).compare(&decimal).is_eq());
+        }
+        assert_eq!(exec.is_unparallel_exec, serial);
+        assert_eq!(exec.parallel.is_some(), !serial);
+        exec.next(&mut out).unwrap();
+        assert_eq!(out.num_rows(), 0);
+        assert_eq!(reads.load(Ordering::SeqCst), rows.len() + 1);
         exec.close().unwrap();
         assert_eq!(exec.mem_tracker.bytes_consumed(), 0);
     }

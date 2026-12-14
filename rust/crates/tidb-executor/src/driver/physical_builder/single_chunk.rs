@@ -37,6 +37,28 @@ pub(super) fn eligible(
         })
 }
 
+// A split Final SUM retains the original arguments and result type.
+// build_sum uses Sum4Decimal in both Final and Partial2. With at most
+// one subtotal, the only merge we skip would add it to zero.
+pub(super) fn scalar_sum(
+    child: Option<&PhysicalPlan>,
+    descriptors: &[AggFuncDesc],
+    group_by: &[Expression],
+) -> bool {
+    use tidb_datatype::FieldTypeCode::NewDecimal;
+    let [sum] = descriptors else { return false };
+    group_by.is_empty()
+        && matches!(child, Some(PhysicalPlan::TableReader(reader))
+            if reader.store_type == tidb_kv::store_type::StoreType::TiKv)
+        && sum.base.name == "sum"
+        && sum.mode == AggFunctionMode::Final
+        && !sum.has_distinct
+        && sum.order_by_items.is_empty()
+        && sum.base.ret_type.code() == NewDecimal
+        && matches!(sum.base.args.as_slice(), [Expression::Column(col)]
+            if col.ret_type.as_ref().is_some_and(|ty| ty.code() == NewDecimal))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -45,22 +67,45 @@ mod tests {
     use tidb_exprctx::ZonedNoColumns;
     use tidb_kv::store_type::StoreType;
     use tidb_planner_core_operator_physicalop::{
-        BasePhysicalPlan, PhysicalTableReader, physical_table_reader::ReadReqType,
+        physical_table_reader::ReadReqType, BasePhysicalPlan, PhysicalTableReader,
     };
+
+    fn reader(store_type: StoreType) -> PhysicalPlan {
+        PhysicalPlan::TableReader(PhysicalTableReader {
+            base: BasePhysicalPlan::with_id(2, "TableReader", 0),
+            table_plan: None,
+            store_type,
+            is_common_handle: false,
+            read_req_type: ReadReqType::Cop,
+            plan_part_info: None,
+            table_scan_and_partition_infos: Vec::new(),
+        })
+    }
+
+    #[test]
+    fn scalar_sum_requires_final_decimal_input() {
+        let tikv = reader(StoreType::TiKv);
+        let ty = FieldType::new(FieldTypeCode::NewDecimal);
+        let col = Expression::Column(Column::new(1, ty));
+        let ctx = ZonedNoColumns(SessionTimeZone::utc());
+        let mut sum = [AggFuncDesc::new(&ctx, "sum", vec![col.clone()], false).unwrap()];
+        assert!(!scalar_sum(Some(&tikv), &sum, &[]));
+        sum[0].mode = AggFunctionMode::Final;
+        assert!(scalar_sum(Some(&tikv), &sum, &[]));
+        assert!(!scalar_sum(Some(&reader(StoreType::TiFlash)), &sum, &[]));
+        assert!(!scalar_sum(Some(&tikv), &sum, &[col]));
+        sum[0].has_distinct = true;
+        assert!(!scalar_sum(Some(&tikv), &sum, &[]));
+        sum[0].has_distinct = false;
+        sum[0].base.args = vec![Expression::Column(Column::new(
+            1,
+            FieldType::new(FieldTypeCode::LongLong),
+        ))];
+        assert!(!scalar_sum(Some(&tikv), &sum, &[]));
+    }
 
     #[test]
     fn grouped_first_row_requires_a_plain_column_and_a_tikv_reader() {
-        let reader = |store_type| {
-            PhysicalPlan::TableReader(PhysicalTableReader {
-                base: BasePhysicalPlan::with_id(2, "TableReader", 0),
-                table_plan: None,
-                store_type,
-                is_common_handle: false,
-                read_req_type: ReadReqType::Cop,
-                plan_part_info: None,
-                table_scan_and_partition_infos: Vec::new(),
-            })
-        };
         let tikv = reader(StoreType::TiKv);
         let ty = FieldType::new(FieldTypeCode::LongLong);
         let keys = [Expression::Column(Column::new(1, ty.clone()))];
