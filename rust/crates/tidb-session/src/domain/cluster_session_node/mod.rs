@@ -2348,6 +2348,7 @@ impl<'s> ClusterServerSession<'s> {
             Some(template) => self.session.statement_kind_parsed(template) == StmtKind::Write,
             None => self.session.statement_kind(&sql).map_err(map_error)? == StmtKind::Write,
         };
+        let mut summary_binding = None;
         if let Some(template) = effective {
             if matches!(template, Stmt::Query(_)) {
                 // Go `executePlanCacheStmt`'s `ContextWithInitializedExecDetails`
@@ -2377,7 +2378,7 @@ impl<'s> ClusterServerSession<'s> {
                 self.lifecycle().on_provider_stmt_start(template)?;
             }
             self.session.set_binary_prepared_execution(true);
-            self.session.reset_context_of_prepared_stmt(&sql, template);
+            summary_binding = self.session.reset_and_capture_binding(&sql, template);
             self.session.set_binary_prepared_execution(false);
             // Go `GetPlanFromPlanCache` step 3, before the lookups below.
             self.session
@@ -2495,11 +2496,12 @@ impl<'s> ClusterServerSession<'s> {
                     };
                     if let Some(cached) = &cached_select {
                         cached_select_served = true;
-                        session.open_prepared_record_set_for(
+                        session.open_prepared_with_binding(
                             cached,
                             prepared_ast
                                 .as_ref()
                                 .expect("cached SELECT retains its definition"),
+                            summary_binding.take(),
                         )
                     } else {
                         // A point-plan identity miss rebuilds the ordinary bound plan.

@@ -1559,6 +1559,7 @@ mod nontransactional;
 pub use nontransactional::{NonTransactionalDml, NonTransactionalInput, NonTransactionalStep};
 mod noop;
 mod observation;
+mod prepared_binding;
 use tidb_executor::compiler::prepared_ast;
 use tidb_executor::compiler::prepared as prepared_statements;
 pub mod session_states;

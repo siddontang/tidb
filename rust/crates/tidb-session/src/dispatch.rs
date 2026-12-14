@@ -817,8 +817,17 @@ impl Session {
         execution: &tidb_executor::PlanCacheExecution,
         prepared: &crate::PreparedAst,
     ) -> Result<crate::OpenedStatement, DriverError> {
+        self.open_prepared_with_binding(execution, prepared, None)
+    }
+
+    pub(crate) fn open_prepared_with_binding(
+        &mut self,
+        execution: &tidb_executor::PlanCacheExecution,
+        prepared: &crate::PreparedAst,
+        binding: Option<crate::prepared_binding::PreparedBinding<'_>>,
+    ) -> Result<crate::OpenedStatement, DriverError> {
         self.begin_statement_execution(prepared.sql())?;
-        self.observe_statement_node(prepared.statement(), true);
+        self.observe_with_prepared_binding(prepared.statement(), true, binding);
         let result = self.open_cached_prepared_select(execution, prepared)?;
         let result = match result {
             Some(result) => Ok(result),
