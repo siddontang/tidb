@@ -1,5 +1,7 @@
 // Copyright 2021 TiKV Project Authors. Licensed under Apache-2.0.
 
+mod point_read;
+
 use std::marker::PhantomData;
 use std::sync::Arc;
 use std::time::Duration;
