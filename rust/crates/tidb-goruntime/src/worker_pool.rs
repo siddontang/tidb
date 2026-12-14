@@ -529,7 +529,9 @@ where
     }
     let total = all.len();
     let tasks = Arc::new(Mutex::new(all.into_iter().enumerate()));
-    let (result_tx, result_rx) = std::sync::mpsc::channel();
+    // A session waiting for its batch must leave its SQL worker available
+    // to other goroutines. Each task can publish at most one result.
+    let (result_tx, result_rx) = crate::chan::unbounded();
     let mut results: Vec<Option<R>> = Vec::with_capacity(total);
     results.resize_with(total, || None);
 
@@ -553,7 +555,7 @@ where
     // Channel EOF joins every admitted worker, including on task panic.
     // Propagate the first panic only after all owned input has been released.
     let mut panic = None;
-    for (index, result) in result_rx {
+    while let Ok((index, result)) = result_rx.recv() {
         match result {
             Ok(value) => results[index] = Some(value),
             Err(error) if panic.is_none() => panic = Some(error),
@@ -912,3 +914,6 @@ mod tests {
         assert_eq!(out[7], vec![7, 7, 7]);
     }
 }
+
+#[cfg(test)]
+mod map_progress;
