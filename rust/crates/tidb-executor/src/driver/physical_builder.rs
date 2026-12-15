@@ -1641,6 +1641,7 @@ fn build_hash_agg_from_child_exec(
         .map_or(tidb_vardef::defaults::DEF_TIDB_ENABLE_PARALLEL_HASHAGG_SPILL, |value| {
             !matches!(value, tidb_datatype::Datum::Int(0) | tidb_datatype::Datum::UInt(0))
         });
+    let scalar_sum = !is_unparallel_exec && single_chunk::scalar_sum(plan.children().first(), &resolved, &group_by);
     let single_chunk = !is_unparallel_exec && single_chunk::eligible(plan.children().first(), &resolved, &group_by);
     let plan_id = i64::from(plan.id());
     let memory = ctx.statement_memory();
@@ -1667,6 +1668,8 @@ fn build_hash_agg_from_child_exec(
         );
         if single_chunk {
             executor.enable_single_chunk_first_row();
+        } else if scalar_sum {
+            executor.enable_single_row_sum();
         }
         executor.set_runtime_stats(runtime_stats, plan_id);
         executor

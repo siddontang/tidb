@@ -931,7 +931,7 @@ impl<C: Columns + Send + Sync + 'static> Executor for HashAggExec<C> {
 
     fn next(&mut self, req: &mut Chunk) -> Result<(), ExecError> {
         req.reset();
-        self.choose_first_row_path()?;
+        self.choose_single_chunk_path()?;
         if self.is_unparallel_exec {
             return self.unparallel_exec(req);
         }
