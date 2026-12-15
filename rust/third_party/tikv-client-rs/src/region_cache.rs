@@ -5692,7 +5692,7 @@ mod test {
         let right = codec.encode_key(b"t\x80\0\0\0\0\0\x22\xa1");
         let next_keyspace = codec.end_key().to_vec();
         let halves = [(11, &left, &right), (12, &right, &next_keyspace)].map(|(id, start, end)| {
-            let mut half = region(id, encoded(start), encoded(end)).region;
+            let mut half = region(id, encoded(start), encoded(end)).region.clone();
             half.region_epoch = Some(RegionEpoch { conf_ver: 1, version: 2 });
             half
         });
