@@ -31,6 +31,7 @@ pub mod wait_group;
 pub mod goroutine;
 #[allow(unsafe_code)]
 pub mod proc;
+mod fair;
 pub mod sync;
 pub mod tenant;
 pub mod deferred_drop;

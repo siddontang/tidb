@@ -269,7 +269,9 @@ impl Task {
     /// One poll of the goroutine (Go `execute`) for tenant `tenant`;
     /// `current` is the worker's [`RUNNING`] cell, read once by the caller
     /// for many polls.
-    fn resume(&mut self, cx: &mut Context<'_>, current: &Cell<*const Running>, tenant: u16) -> Poll<()> {
+    /// Answers the poll, and the tenant (index) its time went to, that time
+    /// and when it ended.
+    fn resume(&mut self, cx: &mut Context<'_>, current: &Cell<*const Running>, tenant: u16) -> (Poll<()>, usize, u64, u64) {
         let task = self;
         task.running.cx.set(std::ptr::from_mut(cx).cast());
         // Go `p.schedtick`: odd while this poll runs (Go `execute` /
@@ -301,10 +303,11 @@ impl Task {
         shared.schedtick.store(shared.schedtick.load(Ordering::Relaxed) + 1, Ordering::Release);
         let wall = &shared.tenant_wall[tenant];
         wall.store(wall.load(Ordering::Relaxed) + used, Ordering::Release);
-        match resumed {
+        let polled = match resumed {
             CoroutineResult::Yield(()) => Poll::Pending,
             CoroutineResult::Return(()) => Poll::Ready(()),
-        }
+        };
+        (polled, tenant, used, ended)
     }
 }
 
@@ -733,7 +736,12 @@ pub fn yield_now() {
 /// Go's preemption of a goroutine that runs past its time slice (10 ms,
 /// `forcePreemptNS`): a goroutine that has run that long since it was last
 /// resumed yields, so the others on its worker (and the worker's netpoller)
-/// run. Called at operator boundaries; free off a goroutine.
+/// run. Not in Go: a poll that ran [`POLL_SLICE_NS`] yields too when
+/// another goroutine waits on its worker, so one poll holds a worker about
+/// that long at most, and a poll of a tenant over its share yields after
+/// [`OVER_SLICE_NS`] or as soon as another tenant's goroutine waits (the
+/// heavy-tenant rule, [`crate::fair`]). Called at operator boundaries and
+/// in long CPU loops (per chunk); cheap, and free off a goroutine.
 pub fn preempt_point() {
     let running = running();
     if running.is_null() {
@@ -744,7 +752,32 @@ pub fn preempt_point() {
     let shared = unsafe { &(*running).shared };
     if shared.preempt.load(Ordering::Relaxed) {
         yield_now();
+        return;
     }
+    let ran = nanotime().saturating_sub(shared.poll_started.load(Ordering::Relaxed));
+    let over = shared.running_over.load(Ordering::Relaxed);
+    if (over && (ran >= OVER_SLICE_NS || SCHED.with(|sched| sched.get().is_some_and(LocalSched::front_waiting))))
+        || (ran >= POLL_SLICE_NS && others_waiting(shared))
+    {
+        yield_now();
+    }
+}
+
+/// How long a poll of a tenant over its share ([`crate::fair`]) runs before
+/// [`preempt_point`] yields, so the worker's I/O driver and timers turn and
+/// the other tenants' goroutines they wake run soon; it yields at once when
+/// one already waits in front.
+pub const OVER_SLICE_NS: u64 = 200_000;
+
+/// How long a poll runs before [`preempt_point`] yields to a goroutine
+/// waiting on the same worker.
+pub const POLL_SLICE_NS: u64 = 2_000_000;
+
+/// Whether another goroutine is runnable on the running goroutine's worker
+/// (queued, `runnext`, back queue, or injected from another thread).
+fn others_waiting(shared: &Shared) -> bool {
+    shared.injected.load(Ordering::Relaxed)
+        || SCHED.with(|sched| sched.get().is_some_and(|sched| !sched.idle_queues()))
 }
 
 /// `stacker::maybe_grow` that knows goroutine stacks: stacker measures the
@@ -1079,6 +1112,9 @@ struct Shared {
     /// Go `preemptone`: sysmon saw one poll outlast its period; the
     /// goroutine yields at its next [`preempt_point`].
     preempt: AtomicBool,
+    /// The running poll's tenant is over its share of this worker
+    /// ([`crate::fair`]): it yields sooner ([`preempt_point`]).
+    running_over: AtomicBool,
     /// Where the goroutine of the current (or last) poll was started.
     running_at: AtomicPtr<Location<'static>>,
     /// The worker thread's CPU clock and wake state, once it started.
@@ -1399,6 +1435,11 @@ fn run_worker(shared: Arc<Shared>) {
             polling: Cell::new(false),
             timers: RefCell::new(Vec::new()),
             timer_fd: std::cell::OnceCell::new(),
+            fair: UnsafeCell::new(Fair {
+                on: *crate::fair::BACK_QUEUE_ON,
+                share: crate::fair::WorkerShare::new(nanotime()),
+                back: crate::fair::BackQueue::default(),
+            }),
             shared,
         });
     });
@@ -1438,7 +1479,8 @@ const CLASSES: usize = 3;
 const STARVATION_PICK: u32 = 16;
 /// How long the root future keeps polling goroutines before tokio's own
 /// tasks (the TiKV transport) and its I/O driver get a turn, checked every
-/// [`RUN_CHECK`] polls and at explicit yields. A turn costs a driver poll
+/// [`RUN_CHECK`] polls and at explicit yields (after every poll while a
+/// tenant is over its share, [`crate::fair`]). A turn costs a driver poll
 /// (`kevent`), so the slice uses elapsed time. A long-running goroutine
 /// may consume a slice on its own before explicitly yielding.
 const RUN_SLICE_NS: u64 = 100_000;
@@ -1680,7 +1722,18 @@ struct LocalSched {
     /// timer (Go `netpoll(delay)`), made on first use; `None` where the
     /// platform has none (the worker then polls without parking).
     timer_fd: std::cell::OnceCell<Option<worker_timer::TimerFd>>,
+    /// The heavy-tenant rule ([`crate::fair`]). Owner-only.
+    fair: UnsafeCell<Fair>,
     shared: Arc<Shared>,
+}
+
+/// A worker's share of its time by tenant, and the over tenants' back
+/// queue ([`crate::fair`]).
+struct Fair {
+    /// The rule is on (`TIDB_TENANT_BACK_QUEUE`, on unless `off`).
+    on: bool,
+    share: crate::fair::WorkerShare,
+    back: crate::fair::BackQueue<Arc<G>, CLASSES>,
 }
 
 thread_local! {
@@ -1695,9 +1748,96 @@ impl LocalSched {
         unsafe { &mut *self.queues.get() }
     }
 
+    #[allow(clippy::mut_from_ref)]
+    fn fair(&self) -> &mut Fair {
+        // SAFETY: owner-only, and as `queues`: no caller holds the reference
+        // across a call that could reach `fair` again.
+        unsafe { &mut *self.fair.get() }
+    }
+
+    /// Queues a runnable goroutine: in its class, or behind the other
+    /// tenants' when its tenant is over its share of the worker.
     fn push(&self, g: Arc<G>) {
         let class = usize::from(g.priority.load(Ordering::Relaxed)).min(CLASSES - 1);
+        let fair = self.fair();
+        if fair.on {
+            let tenant = usize::from(g.tenant.load(Ordering::Relaxed));
+            if tenant != usize::from(crate::tenant::UNTAGGED) {
+                if !fair.share.knows(tenant) && fair.share.arrive(tenant, nanotime(), crate::tenant::weight) {
+                    self.rebalance();
+                }
+                let fair = self.fair();
+                if fair.share.any_over() && fair.share.is_over(tenant) {
+                    fair.back.push(tenant, class, g);
+                    return;
+                }
+            }
+        }
         self.queues()[class].push_back(g);
+    }
+
+    /// The over set changed: an over tenant's queued goroutines move to the
+    /// back queue, and a tenant no longer over takes its own back.
+    fn rebalance(&self) {
+        let fair = self.fair();
+        let queues = self.queues();
+        for &(tenant, over) in fair.share.changes() {
+            if over {
+                for (class, queue) in queues.iter_mut().enumerate() {
+                    let mut kept = VecDeque::with_capacity(queue.len());
+                    for g in queue.drain(..) {
+                        if usize::from(g.tenant.load(Ordering::Relaxed)) == tenant {
+                            fair.back.push(tenant, class, g);
+                        } else {
+                            kept.push_back(g);
+                        }
+                    }
+                    *queue = kept;
+                }
+            } else if let Some(taken) = fair.back.take(tenant) {
+                for (queue, mut taken) in queues.iter_mut().zip(taken) {
+                    queue.append(&mut taken);
+                }
+            }
+        }
+    }
+
+    /// A poll of tenant `tenant` used `used` and ended at `ended`.
+    fn account(&self, tenant: usize, used: u64, ended: u64) {
+        let fair = self.fair();
+        if fair.on && tenant != usize::from(crate::tenant::UNTAGGED) && fair.share.account(tenant, used, ended, crate::tenant::weight) {
+            self.rebalance();
+        }
+    }
+
+    /// Flags the poll about to run when its tenant is over its share.
+    #[inline]
+    fn mark_running_over(&self, g: &G) {
+        let fair = self.fair();
+        let over = fair.share.any_over() && fair.share.is_over(usize::from(g.tenant.load(Ordering::Relaxed)));
+        if over || self.shared.running_over.load(Ordering::Relaxed) {
+            self.shared.running_over.store(over, Ordering::Relaxed);
+        }
+    }
+
+    /// Another tenant's goroutine waits on this worker: queued in front,
+    /// injected from another thread, or behind a due timer.
+    fn front_waiting(&self) -> bool {
+        // SAFETY: owner-only leaf reads.
+        let queued = unsafe { (*self.queues.get()).iter().any(|queue| !queue.is_empty()) || (*self.runnext.get()).is_some() };
+        queued
+            || self.shared.injected.load(Ordering::Relaxed)
+            || self.timers.try_borrow().is_ok_and(|timers| {
+                let now = nanotime();
+                timers.iter().any(|timer| timer.1 <= now)
+            })
+    }
+
+    /// Nothing runnable waits on this worker: run queues, `runnext`, back
+    /// queue.
+    fn idle_queues(&self) -> bool {
+        // SAFETY: owner-only leaf reads.
+        unsafe { (*self.queues.get()).iter().all(VecDeque::is_empty) && (*self.runnext.get()).is_none() && (*self.fair.get()).back.is_empty() }
     }
 
     /// Go `checkTimers`: wakes the goroutines whose [`sleep_on_worker`]
@@ -1768,12 +1908,34 @@ impl LocalSched {
     /// Go `runqget`: `runnext` unless a higher class waits, else the highest
     /// class; every [`STARVATION_PICK`]th pick scans from the lowest class
     /// first and passes over `runnext`, so neither starves the rest.
+    ///
+    /// With a tenant over its share ([`crate::fair`]): the tenant first,
+    /// then the class. The over tenants' back queue runs when nothing else
+    /// waits, and at least once in [`crate::fair::FLOOR`] picks.
     fn pick(&self) -> Option<Arc<G>> {
         let picks = self.picks.get().wrapping_add(1);
         self.picks.set(picks);
         // SAFETY: owner-only; a leaf access.
         let runnext = unsafe { &mut *self.runnext.get() };
         let queues = self.queues();
+        let fair = self.fair();
+        if fair.share.any_over() || !fair.back.is_empty() {
+            if let Some(next) = runnext.as_ref() {
+                let tenant = usize::from(next.tenant.load(Ordering::Relaxed));
+                if fair.share.is_over(tenant) {
+                    let class = usize::from(next.priority.load(Ordering::Relaxed)).min(CLASSES - 1);
+                    if let Some(next) = runnext.take() {
+                        fair.back.push(tenant, class, next);
+                    }
+                }
+            }
+            let front_has_work = runnext.is_some() || queues.iter().any(|queue| !queue.is_empty());
+            if fair.back.takes_turn(front_has_work) {
+                if let Some(g) = fair.back.pop() {
+                    return Some(g);
+                }
+            }
+        }
         if picks % STARVATION_PICK == 0 {
             return queues.iter_mut().rev().find_map(VecDeque::pop_front).or_else(|| runnext.take());
         }
@@ -1867,7 +2029,13 @@ impl Future for Run {
                 if sched.shared.runq_len.load(Ordering::Relaxed) != 0 {
                     sched.shared.wake_thief(nanotime());
                 }
-                if (yielded || ran % RUN_CHECK == 0) && nanotime().saturating_sub(started) >= RUN_SLICE_NS {
+                // While a tenant is over its share ([`crate::fair`]) the
+                // slice is checked after every poll, so the I/O driver and
+                // tokio's timers, which wake the other tenants' goroutines,
+                // turn every slice however the over tenant's polls end.
+                if (yielded || ran.is_multiple_of(RUN_CHECK) || sched.fair().share.any_over())
+                    && nanotime().saturating_sub(started) >= RUN_SLICE_NS
+                {
                     self.transport_turn = yielded;
                     exhausted = true;
                 }
@@ -1924,8 +2092,10 @@ fn run_g(sched: &LocalSched, g: Arc<G>, current: &Cell<*const Running>) -> bool 
     let (Some(task), Some(waker)) = (task.as_mut(), waker.as_ref()) else { return false };
     let mut cx = Context::from_waker(waker);
     sched.polling.set(true);
-    let polled = task.resume(&mut cx, current, g.tenant.load(Ordering::Relaxed));
+    sched.mark_running_over(&g);
+    let (polled, tenant, used, ended) = task.resume(&mut cx, current, g.tenant.load(Ordering::Relaxed));
     sched.polling.set(false);
+    sched.account(tenant, used, ended);
     match polled {
         Poll::Ready(()) => {
             g.set_state(G_DONE);
@@ -1984,8 +2154,7 @@ pub(crate) fn can_spin() -> bool {
         sched.get().is_none_or(|sched| {
             // SAFETY: owner-only and a leaf read; the caller is the running
             // goroutine on this worker.
-            let idle_queues = unsafe { (*sched.queues.get()).iter().all(VecDeque::is_empty) && (*sched.runnext.get()).is_none() };
-            idle_queues && sched.shared.runq_len.load(Ordering::Relaxed) == 0 && !sched.shared.injected.load(Ordering::Relaxed)
+            sched.idle_queues() && sched.shared.runq_len.load(Ordering::Relaxed) == 0 && !sched.shared.injected.load(Ordering::Relaxed)
         })
     })
 }
@@ -2277,6 +2446,7 @@ fn workers() -> &'static Workers {
                     measured_at: AtomicU64::new(0),
                     schedtick: AtomicU64::new(0),
                     preempt: AtomicBool::new(false),
+                    running_over: AtomicBool::new(false),
                     running_at: AtomicPtr::new(std::ptr::null_mut()),
                     thread: OnceLock::new(),
                     runq: Mutex::new(VecDeque::new()),
@@ -2456,6 +2626,7 @@ fn sysmon(workers: &[Arc<Shared>]) {
         .collect();
     let mut charges: Vec<crate::tenant::WorkerCharge> = workers.iter().map(|_| Default::default()).collect();
     let mut wall = Vec::new();
+    let mut admission = crate::tenant::Admission::default();
     let mut ticks = 0u64;
     loop {
         std::thread::sleep(SYSMON_PERIOD);
@@ -2512,6 +2683,10 @@ fn sysmon(workers: &[Arc<Shared>]) {
             seen.tick = tick;
             seen.cpu = cpu;
             seen.at = now;
+        }
+        // Statement admission ([`crate::tenant::admission_held`]).
+        if *crate::tenant::ADMISSION_ON {
+            admission.observe(nanotime(), workers.len());
         }
     }
 }

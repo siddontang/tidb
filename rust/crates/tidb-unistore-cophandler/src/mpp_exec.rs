@@ -276,6 +276,10 @@ fn scan_range(
     start_ts: u64,
     desc: bool,
 ) -> Vec<KvPair> {
+    // Not in Go: the embedded store scans on its caller's goroutine; a
+    // request of many short ranges yields between them as Go's preemption
+    // would.
+    tidb_goruntime::proc::preempt_point();
     let (start_key, end_key) = if desc {
         (range.end.to_vec(), range.start.to_vec())
     } else {
@@ -634,6 +638,11 @@ impl<'a> TableScanExec<'a> {
                     }
                     let pair_idx = self.pair_idx;
                     self.pair_idx += 1;
+                    // Not in Go: the embedded store decodes on its caller's
+                    // goroutine, which yields as Go's preemption would.
+                    if pair_idx % 32 == 31 {
+                        tidb_goruntime::proc::preempt_point();
+                    }
                     match self.process(pair_idx) {
                         Err(err) => {
                             self.range_scanned();
@@ -1004,7 +1013,12 @@ impl<'a> MppExec<'a> for IndexScanExec<'a> {
             let old_cnt = self.row_cnt;
             self.ndv_cnt = 0;
             let mut scanned = Ok(());
-            for pair in pairs {
+            for (at, pair) in pairs.iter().enumerate() {
+                // Not in Go: the embedded store decodes on its caller's
+                // goroutine, which yields as Go's preemption would.
+                if at % 32 == 31 {
+                    tidb_goruntime::proc::preempt_point();
+                }
                 if let Some(error) = pair_error(pair) {
                     scanned = Err(error);
                     break;
@@ -1214,6 +1228,10 @@ impl<'a> IndexLookUpExec<'a> {
                 break;
             }
             for row in chk {
+                // Not in Go: as the scans above.
+                if index_rows.len() % 128 == 127 {
+                    tidb_goruntime::proc::preempt_point();
+                }
                 sorted_handles.push(OrderedHandle {
                     handle: self.build_handle(&row)?,
                     index_order: index_rows.len(),
@@ -1232,7 +1250,11 @@ impl<'a> IndexLookUpExec<'a> {
         let mut table_scans = Vec::new();
         let mut counts = Vec::new();
         let mut cur = RegionHandles::default();
-        for h in sorted_handles {
+        for (at, h) in sorted_handles.into_iter().enumerate() {
+            // Not in Go: as the scans above.
+            if at % 128 == 127 {
+                tidb_goruntime::proc::preempt_point();
+            }
             if handle_filter.as_ref().is_some_and(|filter| !filter(&h.handle)) {
                 left_rows[h.index_order] = true;
                 continue;
@@ -1314,6 +1336,8 @@ impl<'a> MppExec<'a> for IndexLookUpExec<'a> {
             let mut read_cnt = 0;
             let mut scanned = tbl_scan.open();
             while scanned.is_ok() {
+                // Not in Go: between chunks, as Go's preemption would.
+                tidb_goruntime::proc::preempt_point();
                 match tbl_scan.next() {
                     Err(error) => scanned = Err(error),
                     Ok(Some(chk)) if !chk.is_empty() => {
@@ -1543,6 +1567,8 @@ impl<'a> MppExec<'a> for TopNExec<'a> {
                 let keys = self.spec.evaluate(&row).map_err(MppExecError::Other)?;
                 candidates.push((row, keys));
             }
+            // Not in Go: between chunks, as Go's preemption would.
+            tidb_goruntime::proc::preempt_point();
         }
         // Go `topNHeap.totalCount`, then `sort.Sort(&e.heap.topNSorter)`.
         self.rows = crate::go_topn_heap_finish(&self.spec.keys, candidates, self.spec.limit)
@@ -1591,6 +1617,8 @@ impl<'a> AggExec<'a> {
             for row in &chk {
                 aggregator.update(row).map_err(MppExecError::Other)?;
             }
+            // Not in Go: between chunks, as Go's preemption would.
+            tidb_goruntime::proc::preempt_point();
         }
         let mut chk = aggregator.finish();
         use tidb_exprctx::Columns;

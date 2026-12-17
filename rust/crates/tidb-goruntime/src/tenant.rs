@@ -62,8 +62,12 @@ pub struct Tenant {
     pub name: Arc<str>,
     /// The keyspace's ID, once a registration named it.
     pub keyspace_id: Option<u32>,
-    /// Its weight for a share of the workers (1 until set).
+    /// Its weight for a share of the workers: its RU limit, 0 when it has
+    /// none ([`set_weight`]).
     pub weight: u32,
+    /// How long its statements waited for admission ([`admission_wait`]),
+    /// in nanoseconds.
+    pub admission_wait_ns: u64,
     /// CPU its goroutines used on the workers, in nanoseconds.
     pub cpu_ns: u64,
     /// SQL CPU request units its resource-group controller reported for it,
@@ -84,6 +88,12 @@ struct Table {
     /// Written by sysmon only.
     cpu_ns: Box<[AtomicU64]>,
     reported_milli_ru: Box<[AtomicU64]>,
+    /// Over its share of a busy node ([`Admission`]): its next statements
+    /// wait before they start.
+    held: Box<[AtomicBool]>,
+    admission_wait_ns: Box<[AtomicU64]>,
+    /// When [`weight_refresh_due`] last answered yes ([`crate::proc::nanotime`]).
+    weight_refreshed_at: Box<[AtomicU64]>,
     /// A keyspace found the table full (logged once).
     full: AtomicBool,
 }
@@ -95,9 +105,12 @@ fn atomics<T>(new: impl Fn() -> T) -> Box<[T]> {
 static TABLE: LazyLock<Table> = LazyLock::new(|| Table {
     by_keyspace: Mutex::new((std::collections::HashMap::new(), vec![(Arc::from(""), None)])),
     len: AtomicUsize::new(1),
-    weight: atomics(|| AtomicU32::new(1)),
+    weight: atomics(|| AtomicU32::new(0)),
     cpu_ns: atomics(|| AtomicU64::new(0)),
     reported_milli_ru: atomics(|| AtomicU64::new(0)),
+    held: atomics(|| AtomicBool::new(false)),
+    admission_wait_ns: atomics(|| AtomicU64::new(0)),
+    weight_refreshed_at: atomics(|| AtomicU64::new(0)),
     full: AtomicBool::new(false),
 });
 
@@ -158,9 +171,27 @@ pub(crate) fn index(slot: TenantSlot) -> usize {
     }
 }
 
-/// Sets the weight of `slot` (for a weighted share; recorded only for now).
+/// Sets the weight of `slot` for its share of the workers: its RU limit, 0
+/// for none. Shares follow the weights only while every tenant sharing
+/// has one; otherwise they are equal.
 pub fn set_weight(slot: TenantSlot, weight: u32) {
-    TABLE.weight[index(slot)].store(weight.max(1), Ordering::Relaxed);
+    TABLE.weight[index(slot)].store(weight, Ordering::Relaxed);
+}
+
+/// Whether `slot`'s weight is due a refresh (at most once a second, for
+/// the caller that answers it).
+#[must_use]
+pub fn weight_refresh_due(slot: TenantSlot) -> bool {
+    let at = &TABLE.weight_refreshed_at[index(slot)];
+    let now = crate::proc::nanotime();
+    let last = at.load(Ordering::Relaxed);
+    (last == 0 || now.saturating_sub(last) >= 1_000_000_000)
+        && at.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+}
+
+/// The weight of slot index `slot` ([`set_weight`]).
+pub(crate) fn weight(slot: usize) -> u32 {
+    TABLE.weight.get(slot).map_or(0, |weight| weight.load(Ordering::Relaxed))
 }
 
 /// CPU the goroutines of `slot` used on the workers, in nanoseconds (as of
@@ -203,8 +234,126 @@ pub fn snapshot() -> Vec<Tenant> {
             weight: table.weight[index].load(Ordering::Relaxed),
             cpu_ns: table.cpu_ns[index].load(Ordering::Relaxed),
             reported_milli_ru: table.reported_milli_ru[index].load(Ordering::Relaxed),
+            admission_wait_ns: table.admission_wait_ns[index].load(Ordering::Relaxed),
         })
         .collect()
+}
+
+/// The process's CPU so far (user and system), from `getrusage`.
+#[allow(unsafe_code)]
+fn process_cpu_ns() -> u64 {
+    // SAFETY: plain-old-data out-parameter.
+    let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+    // SAFETY: `usage` is a valid out-parameter.
+    unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) };
+    let nanos = |time: libc::timeval| {
+        u64::try_from(time.tv_sec).unwrap_or(0) * 1_000_000_000 + u64::try_from(time.tv_usec).unwrap_or(0) * 1000
+    };
+    nanos(usage.ru_utime) + nanos(usage.ru_stime)
+}
+
+/// Whether statement admission is on: `TIDB_TENANT_ADMISSION=on` (off by
+/// default).
+pub static ADMISSION_ON: LazyLock<bool> =
+    LazyLock::new(|| std::env::var("TIDB_TENANT_ADMISSION").is_ok_and(|value| value.trim() == "on"));
+
+/// Whether tenant `slot`'s next statement waits before it starts: the node
+/// (the process) is over [`ADMISSION_BUSY_PERMILLE`] of `GOMAXPROCS` cores
+/// and the tenant
+/// used more than its share over the last second ([`Admission`]). Always
+/// false with admission off, and for [`UNTAGGED`].
+#[must_use]
+pub fn admission_held(slot: TenantSlot) -> bool {
+    slot != UNTAGGED && TABLE.held[index(slot)].load(Ordering::Relaxed)
+}
+
+/// Records that a statement of `slot` waited `ns` for admission.
+pub fn admission_wait(slot: TenantSlot, ns: u64) {
+    TABLE.admission_wait_ns[index(slot)].fetch_add(ns, Ordering::Relaxed);
+}
+
+/// The node is busy past this share of `GOMAXPROCS` cores (thousandths).
+pub const ADMISSION_BUSY_PERMILLE: u64 = 800;
+/// The window admission measures over.
+const ADMISSION_WINDOW_NS: u64 = 1_000_000_000;
+/// How often sysmon decides admission.
+const ADMISSION_EVERY_NS: u64 = 100_000_000;
+
+/// The tenants among `used` (slot index, CPU in the window) that used more
+/// than their share of what all of them used: by weight when each has one,
+/// else equal; none unless two or more used any. A 1/16 margin keeps even
+/// shares from flapping.
+pub(crate) fn over_share(used: &[(usize, u64)], weight: impl Fn(usize) -> u32) -> Vec<usize> {
+    let active: Vec<(usize, u64)> = used.iter().copied().filter(|(slot, ns)| *slot != 0 && *ns != 0).collect();
+    if active.len() < 2 {
+        return Vec::new();
+    }
+    let weights_known = active.iter().all(|(slot, _)| weight(*slot) != 0);
+    let weight_of = |slot: usize| if weights_known { u128::from(weight(slot)) } else { 1 };
+    let total_weight: u128 = active.iter().map(|(slot, _)| weight_of(*slot)).sum();
+    let total: u128 = active.iter().map(|(_, ns)| u128::from(*ns)).sum();
+    active
+        .iter()
+        .filter(|(slot, ns)| u128::from(*ns) * total_weight * 16 > total * weight_of(*slot) * 17)
+        .map(|(slot, _)| *slot)
+        .collect()
+}
+
+/// Sysmon's view for statement admission: the process's CPU and each
+/// tenant's over the last second.
+#[derive(Default)]
+pub(crate) struct Admission {
+    /// Snapshots: when, the process's cumulative CPU, each tenant's.
+    ring: std::collections::VecDeque<(u64, u64, Vec<u64>)>,
+    decided_at: u64,
+    held: Vec<usize>,
+}
+
+impl Admission {
+    /// One sysmon period at `now`, with `workers` workers (`GOMAXPROCS`).
+    /// Every [`ADMISSION_EVERY_NS`] it decides which tenants are held.
+    pub(crate) fn observe(&mut self, now: u64, workers: usize) {
+        if now.saturating_sub(self.decided_at) < ADMISSION_EVERY_NS {
+            return;
+        }
+        self.decided_at = now;
+        let tenants = len();
+        let snapshot: Vec<u64> = (0..tenants).map(|slot| TABLE.cpu_ns[slot].load(Ordering::Relaxed)).collect();
+        self.ring.push_back((now, process_cpu_ns(), snapshot));
+        while self.ring.len() > 2 && self.ring[1].0 + ADMISSION_WINDOW_NS <= now {
+            self.ring.pop_front();
+        }
+        let held = self.decide(now, workers);
+        for slot in &self.held {
+            if !held.contains(slot) {
+                TABLE.held[*slot].store(false, Ordering::Relaxed);
+            }
+        }
+        for slot in &held {
+            TABLE.held[*slot].store(true, Ordering::Relaxed);
+        }
+        self.held = held;
+    }
+
+    fn decide(&self, now: u64, workers: usize) -> Vec<usize> {
+        let (Some((from, cpu_from, tenants_from)), Some((_, cpu_now, tenants_now))) = (self.ring.front(), self.ring.back()) else {
+            return Vec::new();
+        };
+        let span = now.saturating_sub(*from);
+        if span < ADMISSION_WINDOW_NS / 2 || workers == 0 {
+            return Vec::new();
+        }
+        let busy = u128::from(cpu_now.saturating_sub(*cpu_from)) * 1000;
+        if busy <= u128::from(span) * workers as u128 * u128::from(ADMISSION_BUSY_PERMILLE) {
+            return Vec::new();
+        }
+        let used: Vec<(usize, u64)> = tenants_now
+            .iter()
+            .enumerate()
+            .map(|(slot, now)| (slot, now.saturating_sub(tenants_from.get(slot).copied().unwrap_or(0))))
+            .collect();
+        over_share(&used, weight)
+    }
 }
 
 /// The poll (or the part of one since a tenant change) running on a worker
@@ -403,17 +552,6 @@ mod tests {
         u64::try_from(time.tv_sec).unwrap_or(0) * 1_000_000_000 + u64::try_from(time.tv_nsec).unwrap_or(0)
     }
 
-    fn process_cpu_ns() -> u64 {
-        // SAFETY: plain-old-data out-parameter.
-        let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
-        // SAFETY: `usage` is a valid out-parameter.
-        unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) };
-        let nanos = |time: libc::timeval| {
-            u64::try_from(time.tv_sec).unwrap_or(0) * 1_000_000_000 + u64::try_from(time.tv_usec).unwrap_or(0) * 1000
-        };
-        nanos(usage.ru_utime) + nanos(usage.ru_stime)
-    }
-
     fn reference(slot: TenantSlot) -> u64 {
         REFERENCE_NS[usize::from(slot)].load(Ordering::Relaxed)
     }
@@ -535,6 +673,143 @@ mod tests {
     }
 
     const CHILD: &str = "TIDB_GORUNTIME_TENANT_LEDGER_CHILD";
+    const FAIR_CHILD: &str = "TIDB_GORUNTIME_TENANT_FAIR_CHILD";
+
+    #[test]
+    fn over_share_is_by_weight_when_every_tenant_has_one() {
+        let ms = 1_000_000;
+        let equal = |_: usize| 0;
+        // Alone, or with untagged work only: never over.
+        assert!(over_share(&[(1, 900 * ms)], equal).is_empty());
+        assert!(over_share(&[(0, 900 * ms), (1, 100 * ms)], equal).is_empty());
+        // 70/30 of what both used: 1 is over an equal share.
+        assert_eq!(over_share(&[(1, 700 * ms), (2, 300 * ms)], equal), vec![1]);
+        // Even shares do not flap.
+        assert!(over_share(&[(1, 510 * ms), (2, 490 * ms)], equal).is_empty());
+        // RU limits 3:1: 2 is over its quarter.
+        let limits = |slot: usize| if slot == 1 { 3000 } else { 1000 };
+        assert_eq!(over_share(&[(1, 700 * ms), (2, 300 * ms)], limits), vec![2]);
+        // A tenant without a limit makes the shares equal.
+        let partial = |slot: usize| if slot == 1 { 3000 } else { 0 };
+        assert_eq!(over_share(&[(1, 700 * ms), (2, 300 * ms)], partial), vec![1]);
+    }
+
+    /// The heavy-tenant rule on one worker (`GOMAXPROCS=1`, a process of
+    /// its own): sessions buy no share, and a tenant at high priority does
+    /// not pass another tenant's ready goroutines.
+    #[test]
+    fn a_heavy_tenant_goes_behind_the_others() {
+        if std::env::var_os(FAIR_CHILD).is_some() || std::env::var_os(CHILD).is_some() {
+            return;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tenant::tests::fair_child", "--ignored", "--nocapture", "--test-threads=1"])
+            .env(FAIR_CHILD, "1")
+            .env("GOMAXPROCS", "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        println!("{stdout}");
+        assert!(output.status.success(), "fair child failed:\n{stdout}\n{stderr}");
+        assert!(stdout.contains("1 passed"), "fair child did not run:\n{stdout}\n{stderr}");
+    }
+
+    #[test]
+    #[ignore = "run by a_heavy_tenant_goes_behind_the_others in a process of its own"]
+    fn fair_child() {
+        if std::env::var_os(FAIR_CHILD).is_none() {
+            return;
+        }
+        assert_eq!(proc::gomaxprocs(), 1);
+        proc::spawn(STACK, || ()).unwrap().join().unwrap();
+        let cpu_loop = |until: Instant, chunk: u64| {
+            move || {
+                while Instant::now() < until {
+                    burn(chunk);
+                    proc::preempt_point();
+                }
+            }
+        };
+
+        // Sessions buy no share: H runs 8 CPU-bound goroutines, X and Y one
+        // each, all on the one worker, for 1.5 s.
+        let (h, x, y) = (register("fair-h", None), register("fair-x", None), register("fair-y", None));
+        let before: Vec<u64> = [h, x, y].iter().map(|slot| cpu_ns(*slot)).collect();
+        let until = Instant::now() + Duration::from_millis(1500);
+        proc::spawn(STACK, move || {
+            let mut all = Vec::new();
+            proc::set_tenant(h);
+            for _ in 0..8 {
+                all.push(proc::spawn_local(STACK, cpu_loop(until, 100)).unwrap());
+            }
+            for slot in [x, y] {
+                proc::set_tenant(slot);
+                all.push(proc::spawn_local(STACK, cpu_loop(until, 100)).unwrap());
+            }
+            for one in all {
+                one.join().unwrap();
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+        std::thread::sleep(Duration::from_millis(60));
+        let used: Vec<u64> = [h, x, y].iter().zip(&before).map(|(slot, before)| cpu_ns(*slot) - before).collect();
+        let total: u64 = used.iter().sum();
+        let shares: Vec<f64> = used.iter().map(|used| *used as f64 / total as f64).collect();
+        println!("fair sessions: H (8 goroutines), X, Y shares {shares:.3?} of {total} ns");
+
+        // Priority does not pass the rule: A runs 6 goroutines at high
+        // priority in ~2 ms polls; B (normal) sleeps 3 ms 150 times and
+        // measures how late it runs.
+        let (a, b) = (register("fair-a", None), register("fair-b", None));
+        let until = Instant::now() + Duration::from_millis(1500);
+        let late = proc::spawn(STACK, move || {
+            proc::set_tenant(a);
+            let mut heavy = Vec::new();
+            for _ in 0..6 {
+                heavy.push(
+                    proc::spawn_local(STACK, move || {
+                        proc::set_priority(proc::Priority::High);
+                        cpu_loop(until, 500)();
+                    })
+                    .unwrap(),
+                );
+            }
+            proc::set_tenant(b);
+            let reader = proc::spawn_local(STACK, move || {
+                // Let A fill the worker first.
+                proc::sleep(Duration::from_millis(150));
+                let mut late = Vec::new();
+                for _ in 0..150 {
+                    let at = Instant::now();
+                    proc::sleep(Duration::from_millis(3));
+                    late.push(at.elapsed().saturating_sub(Duration::from_millis(3)));
+                }
+                late
+            })
+            .unwrap();
+            let late = reader.join().unwrap();
+            for one in heavy {
+                one.join().unwrap();
+            }
+            late
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+        let mut sorted = late.clone();
+        sorted.sort();
+        let p50 = sorted[sorted.len() / 2];
+        let p99 = sorted[sorted.len() * 99 / 100];
+        println!("fair priority: B late p50 {p50:?} p99 {p99:?} max {:?}", sorted.last().unwrap());
+
+        assert!(shares[0] < 0.5, "8 sessions bought H {:.3} of the worker", shares[0]);
+        assert!(shares[1] > 0.2 && shares[2] > 0.2, "X/Y starved: {shares:.3?}");
+        assert!(shares[0] > 0.05, "H starved: {shares:.3?}");
+        assert!(p99 < Duration::from_millis(5), "a high-priority heavy tenant delayed B by p99 {p99:?}");
+    }
 
     #[test]
     #[ignore = "run by two_tenants_are_charged_their_own_cpu in a process of its own"]
