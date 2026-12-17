@@ -77,10 +77,13 @@ impl<'scope, 'env> Scope<'scope, 'env> {
     {
         let (finished, done) = chan::unbounded::<()>();
         let alive = self.alive.clone();
+        // Not in Go: the thread works for the caller's tenant, and its CPU
+        // is charged to it ([`crate::helper_cpu`]).
+        let tenant = crate::proc::tenant();
         let inner = builder.spawn_scoped(self.inner, move || {
             // Dropped when `f` returns or unwinds: the joins' signal.
             let _signals = (finished, alive);
-            f()
+            crate::helper_cpu::run_as(tenant, f)
         })?;
         Ok(ScopedJoinHandle { inner, done })
     }

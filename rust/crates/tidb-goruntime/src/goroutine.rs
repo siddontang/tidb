@@ -76,10 +76,13 @@ where
     T: Send + 'static,
 {
     let (result_tx, result) = tokio::sync::oneshot::channel();
+    // Not in Go: the job works for the starter's tenant, and its CPU is
+    // charged to it ([`crate::helper_cpu`]).
+    let tenant = crate::proc::tenant();
     run(Box::new(move || {
         // A panic ends the goroutine, not its thread: the payload goes to
         // whoever joins it, and the panic hook has already reported it.
-        let _ = result_tx.send(catch_unwind(AssertUnwindSafe(f)));
+        let _ = result_tx.send(catch_unwind(AssertUnwindSafe(|| crate::helper_cpu::run_as(tenant, f))));
     }))?;
     Ok(GoHandle { result })
 }

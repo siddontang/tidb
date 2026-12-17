@@ -1221,9 +1221,11 @@ where
                 .expect("start a coprocessor worker goroutine"),
         );
     } else if inherit_labels {
-        drop(runtime.spawn(tidb_cpuprofile::labels::inherit_future(worker)));
+        // Not in Go: the task's CPU is charged to the starter's tenant
+        // (`tidb_goruntime::helper_cpu`).
+        drop(runtime.spawn(tidb_goruntime::helper_cpu::charged(tidb_cpuprofile::labels::inherit_future(worker))));
     } else {
-        drop(runtime.spawn(worker));
+        drop(runtime.spawn(tidb_goruntime::helper_cpu::charged(worker)));
     }
 }
 

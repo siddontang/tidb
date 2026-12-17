@@ -27,11 +27,23 @@ use tidb_ast::{AdminStmt, SessionStmt, Stmt};
 
 use crate::Session;
 
-/// A held statement re-checks admission this often...
+/// A held statement re-checks admission this often.
 const ADMISSION_STEP: Duration = Duration::from_millis(2);
-/// ...and starts after this long at most: a held tenant is slowed, never
-/// stopped.
-const ADMISSION_MAX_WAIT: Duration = Duration::from_secs(1);
+
+/// The longest a statement waits for admission
+/// (`TIDB_TENANT_ADMISSION_MAX_WAIT_MS`, default 1 s): past it the
+/// statement starts anyway, so a held tenant is slowed, never stopped.
+static ADMISSION_MAX_WAIT: std::sync::LazyLock<Duration> = std::sync::LazyLock::new(|| {
+    Duration::from_millis(
+        std::env::var("TIDB_TENANT_ADMISSION_MAX_WAIT_MS").ok().and_then(|value| value.trim().parse().ok()).unwrap_or(1000),
+    )
+});
+
+/// After a hold, a tenant's statements start at most one per this long
+/// (`TIDB_TENANT_ADMISSION_PACE_MS`, default 0: no pacing).
+static ADMISSION_PACE_NS: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| {
+    std::env::var("TIDB_TENANT_ADMISSION_PACE_MS").ok().and_then(|value| value.trim().parse::<u64>().ok()).unwrap_or(0) * 1_000_000
+});
 
 /// Statements admission never holds: they end or cancel work.
 pub(crate) fn never_held(stmt: &Stmt) -> bool {
@@ -50,11 +62,12 @@ impl Session {
             return;
         }
         let slot = tidb_goruntime::proc::tenant();
-        if !tenant::admission_held(slot) {
+        let pace = *ADMISSION_PACE_NS;
+        if tenant::admission_may_start(slot, pace) {
             return;
         }
         let started = Instant::now();
-        while tenant::admission_held(slot) && started.elapsed() < ADMISSION_MAX_WAIT {
+        while !tenant::admission_may_start(slot, pace) && started.elapsed() < *ADMISSION_MAX_WAIT {
             tidb_goruntime::proc::sleep(ADMISSION_STEP);
         }
         tenant::admission_wait(slot, u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX));

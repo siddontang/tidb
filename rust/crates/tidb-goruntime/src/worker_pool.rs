@@ -312,10 +312,13 @@ fn enqueue(task: Box<dyn FnOnce() + Send>) {
         drop(crate::proc::go(LANE_STACK_BYTES, task).expect("start a pool task goroutine"));
         return;
     }
+    // Not in Go: the task works for the caller's tenant, and its CPU is
+    // charged to it ([`crate::helper_cpu`]).
+    let tenant = crate::proc::tenant();
     enqueue_on(
         shared(),
         Task {
-            run: task,
+            run: Box::new(move || crate::helper_cpu::run_as(tenant, task)),
             group: None,
         },
     );
@@ -439,6 +442,10 @@ fn try_spawn_lane_detached_with_keep_alive(
         })?);
         return Ok(());
     }
+    // Not in Go: the lane works for the starter's tenant, and its CPU is
+    // charged to it ([`crate::helper_cpu`]).
+    let tenant = crate::proc::tenant();
+    let mut task: LaneTask = Box::new(move || crate::helper_cpu::run_as(tenant, task));
     loop {
         // The most recently idle thread is the warmest one; older ones are
         // left to retire.

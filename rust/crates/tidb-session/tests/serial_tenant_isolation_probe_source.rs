@@ -92,20 +92,80 @@ const HEAVY: [&str; 4] = [
     "select count(distinct c), count(distinct b % 1000) from t",
 ];
 
-/// Runs heavy statements until `until`; answers how many ran.
-fn heavy_loop(mut session: Session, until: Instant) -> u64 {
+/// `PROBE_A_QUERY=helper`: a hash aggregate under a projection, whose
+/// work runs on helper threads (the projection's fetcher and workers, the
+/// aggregate's lanes) rather than on the session's goroutine.
+const HELPER_HEAVY: &str = "select max(n), max(s) from (select c, count(*) + 1 as n, sum(a) + 1 as s from t group by c) x";
+
+/// Statements in flight by heavy tenant (h1 is 0).
+static IN_FLIGHT: [std::sync::atomic::AtomicUsize; 10] = [const { std::sync::atomic::AtomicUsize::new(0) }; 10];
+
+/// Runs heavy statements until `until` (heavy tenant `n`); answers how many
+/// ran.
+fn heavy_loop(mut session: Session, until: Instant, n: usize) -> u64 {
+    let helper = std::env::var("PROBE_A_QUERY").is_ok_and(|value| value == "helper");
     let mut ran = 0u64;
     while Instant::now() < until {
-        let sql = HEAVY[(ran % HEAVY.len() as u64) as usize];
+        let sql = if helper { HELPER_HEAVY } else { HEAVY[(ran % HEAVY.len() as u64) as usize] };
+        IN_FLIGHT[n].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         session.run(sql).unwrap_or_else(|error| panic!("{sql}: {error:?}"));
+        IN_FLIGHT[n].fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
         ran += 1;
     }
     ran
 }
 
-/// Point selects every `period` from `start` until `until`: each one's
-/// latency from when it was due (or from when the previous one finished,
-/// when that was later), so a late wake counts as a client would see it.
+/// Prints the helper-heavy statement's plan once.
+fn explain_helper_heavy(store: &Arc<MockStoreDomain>) {
+    if std::env::var("PROBE_A_QUERY").is_ok_and(|value| value == "helper") {
+        let mut session = session(store, false);
+        let plan = session.run(&format!("explain {HELPER_HEAVY}")).expect("explain");
+        println!("probe-plan: {plan:?}");
+    }
+}
+
+/// CPU over a window three ways: the ledger's per-tenant totals, the
+/// independent audit by (thread, tenant) ([`tidb_goruntime::cpu_audit`]),
+/// and the process's (`getrusage`).
+struct CpuWindow {
+    ledger: Vec<u64>,
+    helper: Vec<u64>,
+    audit: std::collections::HashMap<Option<tenant::TenantSlot>, u64>,
+    process: u64,
+}
+
+impl CpuWindow {
+    fn now() -> Self {
+        let rows = tenant::snapshot();
+        Self {
+            ledger: rows.iter().map(|row| row.cpu_ns).collect(),
+            helper: rows.iter().map(|row| row.helper_cpu_ns).collect(),
+            audit: tidb_goruntime::cpu_audit::by_tenant().into_iter().collect(),
+            process: tenant::process_cpu_ns(),
+        }
+    }
+
+    /// Per slot (index) over `since..self`: ledger, helper part, audit; and
+    /// the ledger total, the audit's no-tenant time, the process CPU.
+    fn since(&self, since: &Self) -> (Vec<(u64, u64, u64)>, u64, u64, u64) {
+        let slots = self.ledger.len();
+        let at = |values: &Vec<u64>, slot: usize| values.get(slot).copied().unwrap_or(0);
+        let audit = |window: &Self, slot: Option<tenant::TenantSlot>| window.audit.get(&slot).copied().unwrap_or(0);
+        let per: Vec<(u64, u64, u64)> = (0..slots)
+            .map(|slot| {
+                let key = Some(tenant::TenantSlot::try_from(slot).unwrap());
+                (
+                    at(&self.ledger, slot).saturating_sub(at(&since.ledger, slot)),
+                    at(&self.helper, slot).saturating_sub(at(&since.helper, slot)),
+                    audit(self, key).saturating_sub(audit(since, key)),
+                )
+            })
+            .collect();
+        let ledger_total = per.iter().map(|row| row.0).sum();
+        (per, ledger_total, audit(self, None).saturating_sub(audit(since, None)), self.process - since.process)
+    }
+}
+
 /// Point selects at a fixed rate: read `n` is due at `start + n x period`,
 /// and its latency is measured from that deadline, so a read that starts
 /// late because an earlier one ran long counts its wait (no coordinated
@@ -151,13 +211,14 @@ fn tenant_isolation_probe() {
     let warmup = Duration::from_secs(env_or("PROBE_WARMUP_S", 3));
     let measured = Duration::from_secs(env_or("PROBE_SECONDS", 10));
     let store = store();
+    explain_helper_heavy(&store);
     let (a, b) = (tenant::register("probe-a", None), tenant::register("probe-b", None));
     let solo = place.starts_with("solo");
     let warm = place == "solo-warm";
     let started = Instant::now();
     let measure_from = started + warmup;
     let until = measure_from + measured;
-    let cpu_before = Arc::new(std::sync::Mutex::new(None));
+    let cpu_before = Arc::new(tidb_goruntime::sync::Mutex::new(None));
     let run = {
         let store = Arc::clone(&store);
         let place = place.clone();
@@ -167,7 +228,7 @@ fn tenant_isolation_probe() {
                 proc::set_tenant(a);
                 for _ in 0..a_sessions {
                     let store = Arc::clone(&store);
-                    let job = move || heavy_loop(session(&store, high), until);
+                    let job = move || heavy_loop(session(&store, high), until, 0);
                     heavy.push(if place == "same" { proc::spawn_local(STACK, job) } else { proc::spawn(STACK, job) }.unwrap());
                 }
             }
@@ -215,8 +276,9 @@ fn tenant_isolation_probe() {
     let b_cpu = tenant::cpu_ns(b) - b_before;
     latencies.sort();
     println!(
-        "probe: place={place} a_priority={} a_sessions={a_sessions} rule={} gomaxprocs={} b_period_ms={} b_count={} \
+        "probe: place={place} a_query={} a_priority={} a_sessions={a_sessions} rule={} gomaxprocs={} b_period_ms={} b_count={} \
          b_p50_us={} b_p90_us={} b_p99_us={} b_max_us={} a_statements={ran} a_cpu_ms={} b_cpu_ms={} slots(a,b)=({a},{b})",
+        std::env::var("PROBE_A_QUERY").unwrap_or_else(|_| "mixed".to_owned()),
         if high { "high" } else { "equal" },
         std::env::var("TIDB_TENANT_BACK_QUEUE").unwrap_or_else(|_| "on".to_owned()),
         proc::gomaxprocs(),
@@ -239,6 +301,9 @@ fn nine_heavy_tenants_probe() {
     let period = Duration::from_millis(env_or("PROBE_B_PERIOD_MS", 10));
     let warmup = Duration::from_secs(env_or("PROBE_WARMUP_S", 3));
     let measured = Duration::from_secs(env_or("PROBE_SECONDS", 10));
+    if std::env::var("PROBE_AUDIT").map_or(true, |value| value != "0") {
+        tidb_goruntime::cpu_audit::enable();
+    }
     let store = store();
     let heavy: Vec<tenant::TenantSlot> = (1..=9).map(|n| tenant::register(&format!("probe-h{n}"), None)).collect();
     let reader = tenant::register("probe-reader", None);
@@ -253,7 +318,7 @@ fn nine_heavy_tenants_probe() {
             sessions.push(
                 proc::spawn_connection(STACK, move || {
                     proc::set_tenant(slot);
-                    heavy_loop(session(&store, false), until)
+                    heavy_loop(session(&store, false), until, n)
                 })
                 .unwrap(),
             );
@@ -266,14 +331,47 @@ fn nine_heavy_tenants_probe() {
     })
     .unwrap();
     std::thread::sleep(measure_from.saturating_duration_since(Instant::now()));
-    let before: Vec<u64> = heavy.iter().chain([&reader]).map(|slot| tenant::cpu_ns(*slot)).collect();
+    let before = CpuWindow::now();
+    let threads_before: std::collections::HashMap<String, u64> = tidb_goruntime::cpu_audit::all_threads_by_name().into_iter().collect();
+    // h1's admission hold and statements in flight, sampled every 10 ms.
+    let watch = {
+        let h1 = heavy[0];
+        std::thread::spawn(move || {
+            let (mut samples, mut held, mut in_flight) = (0u64, 0u64, 0u64);
+            while Instant::now() < until {
+                samples += 1;
+                held += u64::from(tenant::admission_held(h1));
+                in_flight += IN_FLIGHT[0].load(std::sync::atomic::Ordering::Relaxed) as u64;
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            (held as f64 / samples.max(1) as f64, in_flight as f64 / samples.max(1) as f64)
+        })
+    };
     let mut latencies = reading.join().unwrap();
     let statements: Vec<u64> = sessions.into_iter().map(|one| one.join().unwrap()).collect();
     std::thread::sleep(Duration::from_millis(60));
-    let used: Vec<u64> =
-        heavy.iter().chain([&reader]).zip(&before).map(|(slot, before)| tenant::cpu_ns(*slot) - before).collect();
-    let total: u64 = used.iter().sum();
-    let shares: Vec<String> = used.iter().map(|used| format!("{:.3}", *used as f64 / total.max(1) as f64)).collect();
+    let (per_slot, ledger_total, audit_untagged, process) = CpuWindow::now().since(&before);
+    let (h1_held, h1_in_flight) = watch.join().unwrap();
+    let mut threads: Vec<(String, u64)> = tidb_goruntime::cpu_audit::all_threads_by_name()
+        .into_iter()
+        .map(|(name, cpu)| {
+            let used = cpu.saturating_sub(threads_before.get(&name).copied().unwrap_or(0));
+            (name, used)
+        })
+        .collect();
+    threads.sort_by_key(|(_, used)| std::cmp::Reverse(*used));
+    let threads_total: u64 = threads.iter().map(|(_, used)| used).sum();
+    let top: Vec<String> = threads.iter().take(12).map(|(name, used)| format!("{name}={}", used / 1_000_000)).collect();
+    println!("probe-threads: total_ms={} top_ms=[{}]", threads_total / 1_000_000, top.join(","));
+    let tenants: Vec<usize> = heavy.iter().chain([&reader]).map(|slot| usize::from(*slot)).collect();
+    let share_of = |pick: fn(&(u64, u64, u64)) -> u64| {
+        let used: Vec<u64> = tenants.iter().map(|slot| pick(&per_slot[*slot])).collect();
+        let total: u64 = used.iter().sum();
+        used.iter().map(|used| format!("{:.3}", *used as f64 / total.max(1) as f64)).collect::<Vec<_>>().join(",")
+    };
+    let total: u64 = tenants.iter().map(|slot| per_slot[*slot].0).sum();
+    let helper_total: u64 = tenants.iter().map(|slot| per_slot[*slot].1).sum();
+    let audit_total: u64 = per_slot.iter().map(|row| row.2).sum::<u64>() + audit_untagged;
     latencies.sort();
     let mut per_tenant = Vec::new();
     let mut at = 0;
@@ -284,14 +382,35 @@ fn nine_heavy_tenants_probe() {
     }
     println!(
         "probe: nine rule={} serial={} gomaxprocs={} many_sessions={many} other_sessions={others} \
-         shares(h1..h9,reader)=[{}] statements(h1..h9)={per_tenant:?} reader_count={} reader_p50_us={} reader_p99_us={} total_cpu_ms={}",
+         admission={} audit_shares(h1..h9,reader)=[{}] ledger_shares=[{}] statements(h1..h9)={per_tenant:?} reader_count={} \
+         reader_p50_us={} reader_p99_us={} tenants_cpu_ms={} helper_cpu_ms={} ledger_all_ms={} process_cpu_ms={} \
+         coverage(ledger/process)={:.3} audit_all_ms={} audit_untagged_ms={} coverage(audit/process)={:.3} \
+         h1_held={h1_held:.2} h1_in_flight={h1_in_flight:.1} max_wait_ms={} pace_ms={}",
         std::env::var("TIDB_TENANT_BACK_QUEUE").unwrap_or_else(|_| "on".to_owned()),
         std::env::var("PROBE_SERIAL").unwrap_or_else(|_| "0".to_owned()),
         proc::gomaxprocs(),
-        shares.join(","),
+        std::env::var("TIDB_TENANT_ADMISSION").unwrap_or_else(|_| "off".to_owned()),
+        share_of(|row| row.2),
+        share_of(|row| row.0),
         latencies.len(),
         us(percentile(&latencies, 50)),
         us(percentile(&latencies, 99)),
         total / 1_000_000,
+        helper_total / 1_000_000,
+        ledger_total / 1_000_000,
+        process / 1_000_000,
+        ledger_total as f64 / process.max(1) as f64,
+        audit_total / 1_000_000,
+        audit_untagged / 1_000_000,
+        audit_total as f64 / process.max(1) as f64,
+        std::env::var("TIDB_TENANT_ADMISSION_MAX_WAIT_MS").unwrap_or_else(|_| "1000".to_owned()),
+        std::env::var("TIDB_TENANT_ADMISSION_PACE_MS").unwrap_or_else(|_| "0".to_owned()),
     );
+    if let Ok(path) = std::env::var("PROBE_AUDIT_DUMP") {
+        let mut text = String::new();
+        for row in tidb_goruntime::cpu_audit::rows() {
+            text.push_str(&format!("{}\t{}\t{:?}\t{}\t{}\n", row.thread, row.tid, row.tenant, row.intervals, row.cpu_ns));
+        }
+        std::fs::write(path, text).expect("audit dump");
+    }
 }

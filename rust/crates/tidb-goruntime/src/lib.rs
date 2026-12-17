@@ -32,6 +32,8 @@ pub mod goroutine;
 #[allow(unsafe_code)]
 pub mod proc;
 mod fair;
+pub mod cpu_audit;
+pub mod helper_cpu;
 pub mod sync;
 pub mod tenant;
 pub mod deferred_drop;

@@ -68,8 +68,13 @@ pub struct Tenant {
     /// How long its statements waited for admission ([`admission_wait`]),
     /// in nanoseconds.
     pub admission_wait_ns: u64,
-    /// CPU its goroutines used on the workers, in nanoseconds.
+    /// CPU its goroutines used on the workers and its helper jobs used on
+    /// their OS threads ([`helper_cpu_ns`](Self::helper_cpu_ns)), in
+    /// nanoseconds.
     pub cpu_ns: u64,
+    /// The part of `cpu_ns` its helper jobs used on OS threads (lanes,
+    /// [`crate::goroutine::go`]), in nanoseconds.
+    pub helper_cpu_ns: u64,
     /// SQL CPU request units its resource-group controller reported for it,
     /// in milli-RU ([`add_reported_ru`]).
     pub reported_milli_ru: u64,
@@ -85,12 +90,18 @@ struct Table {
     /// Slots in use, [`UNTAGGED`] included (read without the lock).
     len: AtomicUsize,
     weight: Box<[AtomicU32]>,
-    /// Written by sysmon only.
+    /// Written by sysmon, and by helper jobs as they end
+    /// ([`crate::helper_cpu`]).
     cpu_ns: Box<[AtomicU64]>,
+    helper_cpu_ns: Box<[AtomicU64]>,
     reported_milli_ru: Box<[AtomicU64]>,
     /// Over its share of a busy node ([`Admission`]): its next statements
     /// wait before they start.
     held: Box<[AtomicBool]>,
+    /// When it was last held, and when its next statement may start after
+    /// a hold ([`admission_may_start`]), [`crate::proc::nanotime`].
+    held_at: Box<[AtomicU64]>,
+    next_start: Box<[AtomicU64]>,
     admission_wait_ns: Box<[AtomicU64]>,
     /// When [`weight_refresh_due`] last answered yes ([`crate::proc::nanotime`]).
     weight_refreshed_at: Box<[AtomicU64]>,
@@ -107,8 +118,11 @@ static TABLE: LazyLock<Table> = LazyLock::new(|| Table {
     len: AtomicUsize::new(1),
     weight: atomics(|| AtomicU32::new(0)),
     cpu_ns: atomics(|| AtomicU64::new(0)),
+    helper_cpu_ns: atomics(|| AtomicU64::new(0)),
     reported_milli_ru: atomics(|| AtomicU64::new(0)),
     held: atomics(|| AtomicBool::new(false)),
+    held_at: atomics(|| AtomicU64::new(0)),
+    next_start: atomics(|| AtomicU64::new(0)),
     admission_wait_ns: atomics(|| AtomicU64::new(0)),
     weight_refreshed_at: atomics(|| AtomicU64::new(0)),
     full: AtomicBool::new(false),
@@ -194,11 +208,25 @@ pub(crate) fn weight(slot: usize) -> u32 {
     TABLE.weight.get(slot).map_or(0, |weight| weight.load(Ordering::Relaxed))
 }
 
-/// CPU the goroutines of `slot` used on the workers, in nanoseconds (as of
-/// sysmon's last period).
+/// CPU the goroutines of `slot` used on the workers (as of sysmon's last
+/// period) and its helper jobs used on OS threads, in nanoseconds.
 #[must_use]
 pub fn cpu_ns(slot: TenantSlot) -> u64 {
     TABLE.cpu_ns[index(slot)].load(Ordering::Relaxed)
+}
+
+/// The part of [`cpu_ns`] the helper jobs of `slot` used on OS threads
+/// ([`crate::helper_cpu`]), in nanoseconds.
+#[must_use]
+pub fn helper_cpu_ns(slot: TenantSlot) -> u64 {
+    TABLE.helper_cpu_ns[index(slot)].load(Ordering::Relaxed)
+}
+
+/// Charges `ns` of helper-thread CPU to `slot`.
+pub(crate) fn add_helper_cpu(slot: TenantSlot, ns: u64) {
+    let at = index(slot);
+    TABLE.helper_cpu_ns[at].fetch_add(ns, Ordering::Relaxed);
+    TABLE.cpu_ns[at].fetch_add(ns, Ordering::Relaxed);
 }
 
 /// Worker CPU charged to no tenant, in nanoseconds.
@@ -233,6 +261,7 @@ pub fn snapshot() -> Vec<Tenant> {
             keyspace_id,
             weight: table.weight[index].load(Ordering::Relaxed),
             cpu_ns: table.cpu_ns[index].load(Ordering::Relaxed),
+            helper_cpu_ns: table.helper_cpu_ns[index].load(Ordering::Relaxed),
             reported_milli_ru: table.reported_milli_ru[index].load(Ordering::Relaxed),
             admission_wait_ns: table.admission_wait_ns[index].load(Ordering::Relaxed),
         })
@@ -241,7 +270,7 @@ pub fn snapshot() -> Vec<Tenant> {
 
 /// The process's CPU so far (user and system), from `getrusage`.
 #[allow(unsafe_code)]
-fn process_cpu_ns() -> u64 {
+pub fn process_cpu_ns() -> u64 {
     // SAFETY: plain-old-data out-parameter.
     let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
     // SAFETY: `usage` is a valid out-parameter.
@@ -265,6 +294,26 @@ pub static ADMISSION_ON: LazyLock<bool> =
 #[must_use]
 pub fn admission_held(slot: TenantSlot) -> bool {
     slot != UNTAGGED && TABLE.held[index(slot)].load(Ordering::Relaxed)
+}
+
+/// Whether a statement of `slot` may start now: it is not held and, within
+/// a second after its last hold, no other of its statements started in the
+/// last `pace_ns`, so a released tenant's waiting statements start one by
+/// one rather than all at once (`pace_ns` 0: no pacing).
+pub fn admission_may_start(slot: TenantSlot, pace_ns: u64) -> bool {
+    if admission_held(slot) {
+        return false;
+    }
+    if pace_ns == 0 || slot == UNTAGGED {
+        return true;
+    }
+    let at = index(slot);
+    let now = crate::proc::nanotime();
+    if now.saturating_sub(TABLE.held_at[at].load(Ordering::Relaxed)) >= ADMISSION_WINDOW_NS {
+        return true;
+    }
+    let next = TABLE.next_start[at].load(Ordering::Relaxed);
+    now >= next && TABLE.next_start[at].compare_exchange(next, now + pace_ns, Ordering::Relaxed, Ordering::Relaxed).is_ok()
 }
 
 /// Records that a statement of `slot` waited `ns` for admission.
@@ -331,6 +380,7 @@ impl Admission {
         }
         for slot in &held {
             TABLE.held[*slot].store(true, Ordering::Relaxed);
+            TABLE.held_at[*slot].store(now, Ordering::Relaxed);
         }
         self.held = held;
     }

@@ -285,6 +285,7 @@ impl Task {
         shared.poll_tenant.store(tenant, Ordering::Relaxed);
         #[cfg(test)]
         reference::start();
+        crate::cpu_audit::switch(Some(tenant));
         shared.schedtick.store(tick + 1, Ordering::Release);
         let previous = current.replace(&*task.running);
         reconcile_entered(&task.running.entered.borrow());
@@ -296,6 +297,7 @@ impl Task {
         // ledger value that includes this poll is never read as still
         // running.
         let ended = nanotime();
+        crate::cpu_audit::switch(None);
         let tenant = crate::tenant::index(shared.poll_tenant.load(Ordering::Relaxed));
         #[cfg(test)]
         reference::end(tenant);
@@ -2268,6 +2270,7 @@ pub fn set_tenant(slot: crate::tenant::TenantSlot) {
     let now = nanotime();
     #[cfg(test)]
     reference::split(usize::from(previous));
+    crate::cpu_audit::switch(Some(slot));
     let used = shared.segment_cost(shared.poll_started.load(Ordering::Relaxed), now);
     let tick = shared.schedtick.load(Ordering::Relaxed);
     shared.schedtick.store(tick + 1, Ordering::Relaxed);
@@ -2627,10 +2630,16 @@ fn sysmon(workers: &[Arc<Shared>]) {
     let mut charges: Vec<crate::tenant::WorkerCharge> = workers.iter().map(|_| Default::default()).collect();
     let mut wall = Vec::new();
     let mut admission = crate::tenant::Admission::default();
+    let mut audit_dumped = 0u64;
+    crate::cpu_audit::init();
     let mut ticks = 0u64;
     loop {
         std::thread::sleep(SYSMON_PERIOD);
         ticks += 1;
+        // Helper jobs on OS threads: their CPU since the last charge
+        // ([`crate::helper_cpu`]).
+        crate::helper_cpu::charge_running();
+        crate::cpu_audit::dump_due(nanotime(), &mut audit_dumped);
         if ticks % 1000 == 0 {
             crate::block_profile::dump();
             crate::sched_latency::dump();
