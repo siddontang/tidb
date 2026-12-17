@@ -106,22 +106,29 @@ fn heavy_loop(mut session: Session, until: Instant) -> u64 {
 /// Point selects every `period` from `start` until `until`: each one's
 /// latency from when it was due (or from when the previous one finished,
 /// when that was later), so a late wake counts as a client would see it.
+/// Point selects at a fixed rate: read `n` is due at `start + n x period`,
+/// and its latency is measured from that deadline, so a read that starts
+/// late because an earlier one ran long counts its wait (no coordinated
+/// omission). Every read due before `until` runs.
 fn reader_loop(mut session: Session, start: Instant, until: Instant, period: Duration) -> Vec<Duration> {
     let mut latencies = Vec::new();
-    let mut next = start;
     let mut key = 1i64;
-    while next < until {
+    let mut n = 0u32;
+    loop {
+        let due = start + period * n;
+        if due >= until {
+            break;
+        }
         let now = Instant::now();
-        if next > now {
+        if due > now {
             // The worker's own timer (ns resolution, seen between polls),
             // not tokio's millisecond wheel.
-            proc::block_on(proc::sleep_on_worker(next - now));
+            proc::block_on(proc::sleep_on_worker(due - now));
         }
-        let due = next.max(now);
         key = (key * 48_271) % ROWS;
         session.run(&format!("select c from t where a = {key}")).expect("point select");
         latencies.push(due.elapsed());
-        next += period;
+        n += 1;
     }
     latencies
 }
