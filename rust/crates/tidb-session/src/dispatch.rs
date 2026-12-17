@@ -1628,12 +1628,16 @@ impl Session {
         // runs comes back through this door inside the EXECUTE's compile:
         // Go plans it inside the EXECUTE's `planner.Optimize`, so it opens
         // no compile of its own.
+        // A goroutine past its time slice yields between a statement's
+        // phases (compile, then open) as it does between operators.
+        tidb_goruntime::proc::preempt_point();
         let compile = CompileDepth::enter(&stmt);
         if !compile.nested && tidb_tracing::current_span().is_some() {
             tidb_tracing::begin_thread_region("executor.Compile", Some(sql.to_owned()));
         }
         let result =
             self.prepare_parsed_statement_compile_phase(sql, stmt, prepared, select_plan, dml_plan);
+        tidb_goruntime::proc::preempt_point();
         if !compile.nested {
             tidb_executor::driver::end_held_optimize_region();
             if result.is_ok() {

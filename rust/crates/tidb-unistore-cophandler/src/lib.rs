@@ -137,6 +137,10 @@ pub fn handle_cop_request(
     store: &dyn tidb_unistore_dbreader::DbReader,
     req: &coprocessor::Request,
 ) -> coprocessor::Response {
+    // Not in Go: the embedded store serves a request on its caller's
+    // goroutine, which yields between the caller's work and the request's,
+    // and between the request's phases, as Go's preemption would.
+    tidb_goruntime::proc::preempt_point();
     match req.tp {
         REQ_TYPE_DAG => handle_cop_dag_request(store, req),
         REQ_TYPE_ANALYZE => analyze::handle(store, req),
@@ -321,6 +325,7 @@ fn handle_cop_dag_request_uncached(
         Ok(context) => context,
         Err(message) => return other_error(&message),
     };
+    tidb_goruntime::proc::preempt_point();
     // A chain that fails to build answers its error as `OtherError` (Go's
     // `ErrExecutorNotSupportedMsg` arm; this port's narrowings likewise).
     let run = match build_and_run_mpp_executor(store, &context) {
@@ -410,6 +415,10 @@ fn mpp_execute<'a>(
         intermediate_chunks.resize_with(channels.len(), Vec::new);
         let mut total_rows = 0_u64;
         loop {
+            // Not in Go: the embedded store runs a request on its caller's
+            // goroutine, which yields between chunks as Go's preemption
+            // would.
+            tidb_goruntime::proc::preempt_point();
             let chk = match exec.next() {
                 Ok(chk) => chk,
                 Err(error) => {
@@ -654,7 +663,12 @@ fn encode_chunks(
     };
     let chunks = chunks
         .iter()
-        .map(|chk| chk.iter().map(project).collect::<Result<Vec<_>, _>>())
+        .map(|chk| {
+            // Not in Go: the embedded store encodes on its caller's
+            // goroutine, which yields per chunk as Go's preemption would.
+            tidb_goruntime::proc::preempt_point();
+            chk.iter().map(project).collect::<Result<Vec<_>, _>>()
+        })
         .collect::<Result<Vec<_>, _>>()?;
     let output_fields: Option<Vec<tidb_datatype::FieldType>> = if output_offsets.is_empty() {
         Some(fields.to_vec())
@@ -677,7 +691,10 @@ fn encode_chunks(
             return Ok(EncodedChunks {
                 chunks: chunks
                     .iter()
-                    .map(|chk| use_chunk_encoding(chk, &fields))
+                    .map(|chk| {
+                        tidb_goruntime::proc::preempt_point();
+                        use_chunk_encoding(chk, &fields)
+                    })
                     .collect(),
                 encode_type: tipb::EncodeType::TypeChunk,
             });
@@ -685,6 +702,7 @@ fn encode_chunks(
     }
     let mut encoded = Vec::new();
     for chk in &chunks {
+        tidb_goruntime::proc::preempt_point();
         use_default_encoding(chk, &context.expression_context, &mut encoded)?;
     }
     Ok(EncodedChunks {

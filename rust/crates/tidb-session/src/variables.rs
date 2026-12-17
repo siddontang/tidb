@@ -269,6 +269,9 @@ impl Session {
     /// it as the process list's `RESOURCE_GROUP` (Go `SetProcessInfo` reads
     /// the statement's group, hint included).
     pub(crate) fn activate_statement_resource_group(&mut self, stmt: &Stmt) {
+        // Not in Go: a tenant over its share of a busy node waits here,
+        // before the statement starts (crate::tenant_admission).
+        self.wait_tenant_admission(stmt);
         self.statement_retargets_txn_resource_group = false;
         // Go `executeStmtImpl` rebinds a dropped group after
         // `ResetContextOfStmt`, before the statement compiles.
@@ -303,6 +306,10 @@ impl Session {
             self.active_resource_group.as_str()
         };
         let priority = self.lock_catalog().ok().and_then(|catalog| {
+            // Not in Go: the tenant's weight for its share of the workers.
+            if tidb_keyspace::is_multi_keyspace_mode() {
+                Self::refresh_tenant_weight(&catalog);
+            }
             catalog.resource_group(group).and_then(|info| info.settings.as_ref()).map(|settings| settings.priority)
         });
         match priority {

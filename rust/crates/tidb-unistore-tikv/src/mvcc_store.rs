@@ -1795,7 +1795,13 @@ impl MvccStore {
         if req.reverse {
             keys.reverse();
         }
-        for key in keys {
+        for (at, key) in keys.into_iter().enumerate() {
+            // Not in Go: the embedded store scans on its caller's goroutine,
+            // so a long range yields as Go's preemption would (no engine
+            // guard is held between keys).
+            if at % 32 == 31 {
+                tidb_goruntime::proc::preempt_point();
+            }
             if let Some((value, meta)) = self.engine_get(&key, read_ts) {
                 if ctx.is_rc_check_ts() {
                     if let Err(err) = check_write_meta_rc_check_ts(req.version, &meta) {
@@ -1853,7 +1859,11 @@ impl MvccStore {
         });
         let mut valid = Vec::new();
         let mut prev: Option<&[u8]> = None;
-        for pair in &pairs {
+        for (at, pair) in pairs.iter().enumerate() {
+            // Not in Go: as in `db_reader_scan_range`.
+            if at % 256 == 255 {
+                tidb_goruntime::proc::preempt_point();
+            }
             if prev == Some(pair.key.as_slice()) {
                 continue;
             }
@@ -1933,17 +1943,40 @@ impl MvccStore {
 
     /// The distinct user keys with any committed version in `[start, end)`,
     /// ascending — the engine walk `dbreader`'s iterator performs.
+    ///
+    /// Not in Go: the walk runs on its caller's goroutine, so it takes the
+    /// engine in batches and yields between them as Go's preemption would
+    /// (never while it holds the engine guard). Each key is read on its
+    /// own later anyway, so a batch boundary changes no answer.
     fn committed_keys_in(&self, start_key: &[u8], end_key: &[u8]) -> Vec<Vec<u8>> {
+        use std::ops::Bound;
+        const BATCH: usize = 256;
         let mut keys: Vec<Vec<u8>> = Vec::new();
-        for (key, _) in self.engine().entries.range((start_key.to_vec(), 0)..) {
-            if key.0.as_slice() >= end_key {
-                break;
+        let mut from = Bound::Included((start_key.to_vec(), 0));
+        loop {
+            let engine = self.engine();
+            let mut walked = 0;
+            for (key, _) in engine.entries.range((from.clone(), Bound::Unbounded)) {
+                if key.0.as_slice() >= end_key {
+                    return keys;
+                }
+                if keys.last().map(Vec::as_slice) != Some(key.0.as_slice()) {
+                    if walked == BATCH {
+                        break;
+                    }
+                    walked += 1;
+                    keys.push(key.0.clone());
+                }
             }
-            if keys.last().map(Vec::as_slice) != Some(key.0.as_slice()) {
-                keys.push(key.0.clone());
+            if walked < BATCH {
+                return keys;
             }
+            drop(engine);
+            // The ts is stored inverted, so `(key, u64::MAX)` is the last
+            // version of the last key taken.
+            from = Bound::Excluded((keys.last().expect("a full batch").clone(), u64::MAX));
+            tidb_goruntime::proc::preempt_point();
         }
-        keys
     }
 }
 

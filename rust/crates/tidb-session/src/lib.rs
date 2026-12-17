@@ -1525,6 +1525,7 @@ use tidb_executor::blacklist;
 pub mod testkit;
 pub mod bootstrap;
 mod classify;
+mod tenant_admission;
 pub mod session_errors;
 mod ddl_jobs;
 pub mod ddl_service;

@@ -24,7 +24,10 @@
 //! - `tidb_server_goroutine_unattributed_cpu_seconds_total`: worker CPU no
 //!   goroutine's poll covered (the scheduler, tokio's tasks and I/O driver);
 //! - `tidb_server_shared_thread_cpu_seconds_total{thread}`: threads every
-//!   tenant shares (`tidb-io`, `pd-client`), charged to no tenant.
+//!   tenant shares (`tidb-io`, `pd-client`), charged to no tenant;
+//! - `tidb_server_tenant_admission_wait_seconds_total{keyspace}`: how long
+//!   the keyspace's statements waited to start while it was over its share
+//!   of a busy node (`TIDB_TENANT_ADMISSION=on`).
 
 use prometheus::core::{Collector, Desc};
 use prometheus::proto::MetricFamily;
@@ -45,6 +48,17 @@ fn tenant_ru() -> CounterVec {
         Opts::new(
             "tidb_server_tenant_sql_cpu_ru_total",
             "Request units of SQL CPU each keyspace's resource-group controller reported.",
+        ),
+        &["keyspace"],
+    )
+    .expect("valid tenant metric")
+}
+
+fn admission_wait() -> CounterVec {
+    CounterVec::new(
+        Opts::new(
+            "tidb_server_tenant_admission_wait_seconds_total",
+            "Time each keyspace's statements waited to start while it was over its share of a busy node.",
         ),
         &["keyspace"],
     )
@@ -83,7 +97,11 @@ impl Collector for TenantCpuCollector {
     fn collect(&self) -> Vec<MetricFamily> {
         let cpu = tenant_cpu();
         let ru = tenant_ru();
+        let waited = admission_wait();
         for tenant in tidb_goruntime::tenant::snapshot() {
+            if tenant.admission_wait_ns != 0 {
+                waited.with_label_values(&[tenant.name.as_ref()]).inc_by(tenant.admission_wait_ns as f64 / NANOS_PER_SECOND);
+            }
             cpu.with_label_values(&[tenant.name.as_ref()]).inc_by(tenant.cpu_ns as f64 / NANOS_PER_SECOND);
             if tenant.reported_milli_ru != 0 {
                 ru.with_label_values(&[tenant.name.as_ref()]).inc_by(tenant.reported_milli_ru as f64 / 1000.0);
@@ -97,6 +115,7 @@ impl Collector for TenantCpuCollector {
         }
         let mut families = cpu.collect();
         families.extend(ru.collect());
+        families.extend(waited.collect());
         families.extend(unattributed_cpu.collect());
         families.extend(shared.collect());
         families
@@ -110,6 +129,7 @@ pub(crate) fn register() {
         let descs = [
             tenant_cpu().desc().into_iter().cloned().collect::<Vec<_>>(),
             tenant_ru().desc().into_iter().cloned().collect(),
+            admission_wait().desc().into_iter().cloned().collect(),
             unattributed().desc().into_iter().cloned().collect(),
             shared_threads().desc().into_iter().cloned().collect(),
         ]
@@ -127,9 +147,11 @@ mod tests {
         super::register();
         let slot = tidb_goruntime::tenant::register("metrics-ks", Some(77));
         tidb_goruntime::tenant::add_reported_ru(slot, 1.5);
+        tidb_goruntime::tenant::admission_wait(slot, 250_000_000);
         let body = prometheus::TextEncoder::new().encode_to_string(&prometheus::gather()).unwrap();
         assert!(body.contains("tidb_server_tenant_cpu_seconds_total{keyspace=\"metrics-ks\"}"), "{body}");
         assert!(body.contains("tidb_server_tenant_sql_cpu_ru_total{keyspace=\"metrics-ks\"} 1.5"), "{body}");
         assert!(body.contains("tidb_server_goroutine_unattributed_cpu_seconds_total"), "{body}");
+        assert!(body.contains("tidb_server_tenant_admission_wait_seconds_total{keyspace=\"metrics-ks\"} 0.25"), "{body}");
     }
 }

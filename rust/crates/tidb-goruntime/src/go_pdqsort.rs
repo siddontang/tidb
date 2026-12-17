@@ -36,6 +36,21 @@ pub fn go_sort_func_by<T>(data: &mut [T], mut compare: impl FnMut(&T, &T) -> Ord
     pdqsort(data, 0, data.len(), limit, &mut compare);
 }
 
+/// [`go_sort_func_by`] that, on a goroutine, reaches
+/// [`crate::proc::preempt_point`] every 1024 comparisons, so a long sort
+/// yields as Go's preemption would; the order is the same. Not in Go. For
+/// callers that hold no lock across the sort.
+pub fn go_sort_func_by_preemptible<T>(data: &mut [T], mut compare: impl FnMut(&T, &T) -> Ordering) {
+    let mut compared = 0u32;
+    go_sort_func_by(data, |a, b| {
+        compared = compared.wrapping_add(1);
+        if compared.is_multiple_of(1024) {
+            crate::proc::preempt_point();
+        }
+        compare(a, b)
+    });
+}
+
 fn insertion_sort<T>(
     data: &mut [T],
     start: usize,

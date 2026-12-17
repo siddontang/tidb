@@ -576,9 +576,21 @@ impl TopNChunkHeap {
     }
 
     /// Go `heap.Init(h)`.
+    ///
+    /// Not in Go: on a goroutine it reaches
+    /// [`tidb_goruntime::proc::preempt_point`] every 1024 comparisons, so a
+    /// large heap's build yields as Go's preemption would.
     pub fn heap_init(&mut self) {
+        let mut compared = 0u32;
+        let mut preempt = move || {
+            compared = compared.wrapping_add(1);
+            if compared.is_multiple_of(1024) {
+                tidb_goruntime::proc::preempt_point();
+            }
+        };
         if let Some(keys) = self.row_order.bind(&self.row_chunks, self.row_ptrs.len()) {
             go_heap::init(&mut self.row_ptrs, &mut |&a, &b| {
+                preempt();
                 compare_bound_rows(&keys, a, b) == Ordering::Greater
             });
             return;
@@ -586,6 +598,7 @@ impl TopNChunkHeap {
 
         self.with_ptrs(|heap, ptrs| {
             go_heap::init(ptrs, &mut |a, b| {
+                preempt();
                 heap.key_columns_compare(*a, *b) == Ordering::Greater
             });
         });
@@ -644,6 +657,10 @@ impl TopNChunkHeap {
             }
         }
         for i in start..rows {
+            // Not in Go: a long chunk yields as Go's preemption would.
+            if i % 256 == 255 {
+                tidb_goruntime::proc::preempt_point();
+            }
             self.update(chk.get_row(i));
         }
     }
@@ -800,7 +817,7 @@ impl TopNChunkHeap {
     /// The emit cursor is re-seeded with `offset`, as Go seeds `chkHeap.idx`.
     pub fn sort_row_ptrs_ascending(&mut self, offset: usize) -> Result<(), ExecError> {
         if let Some(keys) = self.row_order.bind(&self.row_chunks, self.row_ptrs.len()) {
-            tidb_goruntime::go_pdqsort::go_sort_func_by(&mut self.row_ptrs, |&a, &b| {
+            tidb_goruntime::go_pdqsort::go_sort_func_by_preemptible(&mut self.row_ptrs, |&a, &b| {
                 compare_bound_rows(&keys, a, b)
             });
             self.idx = offset;
@@ -813,7 +830,7 @@ impl TopNChunkHeap {
         let mut sort_err: Option<ExecError> = None;
         // Go `slices.SortFunc(rowPtrs, keyColumnsCompare)`: the unstable
         // pdqsort, whose tie layout beyond 12 rows is its own.
-        tidb_goruntime::go_pdqsort::go_sort_func_by(&mut order, |&a, &b| {
+        tidb_goruntime::go_pdqsort::go_sort_func_by_preemptible(&mut order, |&a, &b| {
             match self.compare(self.stored_row(ptrs[a]), self.stored_row(ptrs[b])) {
                 Ok(cmp) => cmp,
                 Err(err) => {
