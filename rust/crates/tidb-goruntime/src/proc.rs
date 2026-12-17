@@ -1171,6 +1171,7 @@ where
 }
 
 /// One worker's state that spawners on other threads reach.
+#[cfg_attr(test, derive(Default))]
 struct Shared {
     /// Go's global run queue for this worker: goroutines started ([`spawn`])
     /// or woken from other threads.
@@ -1939,6 +1940,7 @@ impl Shared {
 
 /// A worker's run queues (Go `p.runq`, one per [`Priority`] class, and
 /// `p.runnext`). Owner-only.
+#[cfg_attr(test, derive(Default))]
 struct LocalSched {
     queues: UnsafeCell<[VecDeque<Arc<G>>; CLASSES]>,
     /// Go `runnext`: the goroutine the running one woke runs next (a
@@ -2981,6 +2983,9 @@ where
     });
     Ok(handle)
 }
+
+#[cfg(test)]
+mod dst;
 
 #[cfg(test)]
 mod tests {
