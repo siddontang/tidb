@@ -921,7 +921,12 @@ fn a_resumed_columnar_index_does_not_poll_progress_on_a_multi_keyspace_node() {
         )),
         [["0"]]
     );
-    assert_eq!(row_text(session.run("select count(*) from mysql.tidb_ddl_job")), [["0"]]);
+    // The replica manager can queue a TiFlash status update for vt while the index rolls back.
+    let pending_indexes = format!(
+        "select count(*) from mysql.tidb_ddl_job where type = {}",
+        tidb_model::ActionType::ACTION_ADD_COLUMNAR_INDEX.0
+    );
+    assert_eq!(row_text(session.run(&pending_indexes)), [["0"]]);
     tidb_keyspace::set_multi_keyspace_mode(false);
 }
 
