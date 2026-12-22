@@ -79,8 +79,7 @@ impl<S: StoreClient> Drop for InitializationGuard<S> {
         }
         // The SYSTEM store's lifecycle is managed outside the runtime.
         if self.opener.store().get_keyspace() != "SYSTEM" {
-            let store = self.opener.store().store().clone();
-            let _ = self.opener.store().block_on(store.close());
+            let _ = self.opener.store().close();
         }
     }
 }
@@ -339,8 +338,7 @@ impl<S: StoreClient + Send + 'static> SessionManager<S> {
             &mut need_close_store,
         );
         if need_close_store {
-            let store = self.opener.store().store().clone();
-            let _ = self.opener.store().block_on(store.close());
+            let _ = self.opener.store().close();
         }
     }
 }
@@ -398,8 +396,7 @@ impl<S: StoreClient> Drop for SessionManager<S> {
                 &mut need_close_store,
             );
             if need_close_store {
-                let store = self.opener.store().store().clone();
-                let _ = self.opener.store().block_on(store.close());
+                let _ = self.opener.store().close();
             }
         }
     }
@@ -501,8 +498,7 @@ impl StoreFactory {
         let (client, opener) = prepared.map_err(|error| {
             // The SYSTEM store's lifecycle is managed outside the runtime.
             if target != "SYSTEM" {
-                let native = store.store().clone();
-                let _ = store.block_on(native.close());
+                let _ = store.close();
             }
             error
         })?;
@@ -556,6 +552,8 @@ pub fn install_cross_ks_runtime_factory(
     domain.install_cross_ks_factory(Arc::new(move |ctx, target| stores.create(ctx, target)))
 }
 
+#[cfg(test)]
+mod reopen_test;
 #[cfg(test)]
 mod live_tests {
     use super::*;
