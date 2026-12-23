@@ -3,8 +3,7 @@ Use the variables in multi-tenant-workloads.py and a clean S3 prefix in
 TIDB_TEST_RUSTFS. Set TIDB_TEST_S3_ACCESS_KEY_A, TIDB_TEST_S3_SECRET_KEY_A
 and the corresponding _B variables for the test tenants. Use only disposable
 credentials. Keep the endpoint and bucket in the prefix, without credentials.
-The prefix must
-contain tenant0.csv and tenant1.csv, no header, with the exact rows returned
+The prefix must contain tenant0.csv and tenant1.csv, no header, with the exact rows returned
 by Workloads.seed(0) and Workloads.seed(1). Storage tests write backups below
 unique database names. Run with --disposable on a private cluster only.
 For partial implementations specify test names after --disposable.
@@ -235,15 +234,16 @@ class Storage(w.Workloads):
             self.assertTrue(f"{self.db}/tenant{i}" in rows[0][0])
             self.assertFalse(f"{self.db}/tenant{1-i}" in rows[0][0])
 
-    def test_show_br_job(self):
-        self.test_backup_both()
+    def test_lookup_after_one_backup(self):
+        # The peer may have an older job with the same number.
+        self.backup(0)
+        job = self.backup_job(self.clients[0], 0)
+        self.assertIsNotNone(job)
+        self.check_listing(1, "BACKUPS", False)
         for i, conn in enumerate(self.clients):
-            job = self.backup_job(conn, i)
-            self.assertIsNotNone(job)
-            rows = query(conn, "SHOW BR JOB %s", (job,))
-            self.assertEqual(len(rows), 1)
-            self.assertTrue(f"{self.db}/tenant{i}" in str(rows[0]))
-            self.assertFalse(f"{self.db}/tenant{1-i}" in str(rows[0]))
+            rows = query(conn, "SHOW BR JOB QUERY %s", (job,))
+            self.assertLessEqual(len(rows), 1)
+            self.assertEqual(any(self.db in row[0] for row in rows), i == 0)
 
     def test_cancel_backup_with_peer_backup(self):
         # A cancellation race must fail the test if either job finished first.
