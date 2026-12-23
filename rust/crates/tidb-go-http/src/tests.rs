@@ -152,3 +152,21 @@ fn a_server_closed_kept_alive_connection_does_not_fail_the_next_request() {
         assert_eq!(response.text().unwrap(), "ok");
     }
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn an_open_pooled_connection_can_be_between_dispatch_polls() {
+    let (addr, accepted) = serve(echo);
+    let client = ClientBuilder::new().timeout(Duration::from_secs(3)).build().unwrap();
+    let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let (sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream)).await.unwrap();
+    // Body collection can finish before the dispatcher asks for another
+    // request. Use the same open, unready state before its first poll.
+    assert!(!sender.is_closed() && !sender.is_ready());
+    client.put_idle(format!("http://{addr}|"), sender);
+    // A spawn on the current thread won't poll the dispatcher until we yield.
+    let driver = tokio::spawn(connection);
+    let response = client.post(format!("http://{addr}/echo")).body("payload").send_async().await.unwrap();
+    assert_eq!(response.text().unwrap(), "POST /echo  ua=Go-http-client/1.1 body=payload");
+    assert_eq!(accepted.load(Ordering::SeqCst), 1);
+    driver.abort();
+}
