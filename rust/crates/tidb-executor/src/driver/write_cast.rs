@@ -356,10 +356,9 @@ pub enum CastShape {
     /// `completeInsertErr`: the column and the row are appended, and the code
     /// becomes 1366 / 1265 / 1406 / 1264 accordingly.
     InsertRow,
-    /// `InsertValues.getRow` for INSERT ... SELECT: the error `CastValue`
-    /// returns is completed as [`Self::InsertRow`] completes it, but the
-    /// warnings it appended stay raw (`constant -1 overflows bigint`), since
-    /// only `evalRow` re-completes them.
+    /// Go `InsertValues.getRow` checks `handleErr` but returns the original
+    /// cast error for INSERT ... SELECT. Only LOAD DATA returns `newErr`.
+    /// Warnings from the cast also keep their original text.
     InsertSelectRow,
     /// `handleUpdateError`: `table.CastValue`'s own error, except for
     /// `ErrDataTooLong` and `ErrOverflow`, which keep the decorated form.
@@ -398,15 +397,6 @@ pub fn cast_value_shaped(
 }
 
 impl CastShape {
-    /// Every later decision is the one an INSERT's returned error takes.
-    fn error_shape(self) -> Self {
-        if self == Self::InsertSelectRow {
-            Self::InsertRow
-        } else {
-            self
-        }
-    }
-
     fn warning_shape(self) -> Self {
         match self {
             Self::OnDuplicateAssignment | Self::GeneratedOnDuplicate => Self::InsertRow,
@@ -428,7 +418,7 @@ impl CastCompletion for CastShape {
         column: &str,
         row_index: usize,
     ) -> MysqlError {
-        complete_typed_cast(error, source, field_type, column, row_index, self.error_shape())
+        complete_typed_cast(error, source, field_type, column, row_index, *self)
     }
 
     fn complete_warning(
@@ -449,7 +439,7 @@ impl CastCompletion for CastShape {
     }
 
     fn completes_dst_transition(&self) -> bool {
-        self.error_shape() == Self::InsertRow
+        matches!(self, Self::InsertRow | Self::InsertSelectRow)
     }
 }
 
@@ -984,6 +974,31 @@ use tidb_charset::Collation;
                 "Incorrect string value '\\x81' for column ''"
             );
         }
+    }
+
+    #[test]
+    fn insert_select_returns_the_cast_error_without_values_context() {
+        let ctx = crate::StmtContext::for_dml(false, true, false).with_date_modes(tidb_datatype::DateModes {
+            no_zero_date: true,
+            ..Default::default()
+        });
+        let field = FieldType::new(FieldTypeCode::Datetime);
+        let value = Datum::new_string_datum("0000-00-00 00:00:00");
+        let selected = cast_selected_value_for_column(value.clone(), &field, "dt", 0, &ctx, false)
+            .unwrap_err()
+            .to_mysql_error();
+        assert_eq!(selected.code, 1292);
+        assert_eq!(selected.message, "Incorrect datetime value: '0000-00-00 00:00:00'");
+
+        let literal = cast_value_for_column(value, &field, "dt", 0, &ctx, false)
+            .unwrap_err()
+            .to_mysql_error();
+        assert_eq!(literal.code, 1292);
+        assert_eq!(
+            literal.message,
+            "Incorrect datetime value: '0000-00-00 00:00:00' for column 'dt' at row 1"
+        );
+        assert!(ctx.take_warnings().is_empty());
     }
 
     #[test]
