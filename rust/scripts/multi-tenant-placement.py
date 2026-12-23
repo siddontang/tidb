@@ -142,9 +142,12 @@ if __name__ == "__main__":
         sys.exit("Run locally on the SQL host.")
     import pymysql
     w.pymysql = pymysql
-    tests = ["Placement.test_outfile_refused", "Placement.test_affinity_partitions"]
+    tests = ["Placement.test_outfile_refused"]
     if "--tiflash" in sys.argv:
         tests.append("Placement.test_tiflash")
     if "--no-tiflash" in sys.argv:
         tests.append("Placement.test_zero_tiflash_stores")
+    # Only tenant A truncates a table here. Run this last so both replica
+    # checks start from matching table ID sequences on fresh keyspaces.
+    tests.append("Placement.test_affinity_partitions")
     unittest.main(argv=[sys.argv[0]] + tests, verbosity=2)

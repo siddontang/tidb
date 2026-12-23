@@ -59,14 +59,17 @@ def write_batch(db, batch):
 
 def verify(db, batches):
     for i, tenant in enumerate(TENANTS):
-        starts = (1, 5000 if i == 0 else COUNT + 1, 5000 + COUNT if i == 0 else 2 * COUNT + 1,
-                  5000 + 2 * COUNT if i == 0 else 20000)
+        # Both services reserve 4,000 IDs in storage per allocation.
+        # A restart discards the unused part of each tenant's reservation.
+        restart = (5000 if i == 0 else 1) + 4000
+        starts = (1, 5000 if i == 0 else COUNT + 1, restart,
+                  restart + COUNT if i == 0 else 20000)
         with closing(w.connect(tenant)) as c:
             rows = w.query(c, f"SELECT id,marker,batch,writer,seq FROM {db}.ids ORDER BY id")
         assert len(rows) == COUNT * batches
         for b, start in enumerate(starts[:batches]):
             chunk = rows[b * COUNT:(b + 1) * COUNT]
-            assert [r[0] for r in chunk] == list(range(start, start + COUNT)), (i, b, "ID sequence")
+            assert [r[0] for r in chunk] == list(range(start, start + COUNT)), (i, b, "ID sequence", start, chunk[0][0], chunk[-1][0])
             assert {r[1:] for r in chunk} == {
                 (i, b, writer, seq) for writer in range(SESSIONS) for seq in range(INSERTS)
             }, (i, b, "row markers")
@@ -96,7 +99,7 @@ def run(phase, path):
         verify(db, 2)
         write_batch(db, 2)
         verify(db, 3)
-        print("AUTOID restart continuous", flush=True)
+        print("AUTOID restart at reservation boundary", flush=True)
         with closing(w.connect(TENANTS[1])) as c:
             w.query(c, f"ALTER TABLE {db}.ids AUTO_INCREMENT=20000")
         write_batch(db, 3)
