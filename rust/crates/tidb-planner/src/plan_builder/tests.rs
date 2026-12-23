@@ -1574,6 +1574,33 @@ fn an_eval_error_keeps_its_typed_plan_kind() {
 }
 
 #[test]
+fn explicit_collation_distinguishes_unsupported_from_unknown() {
+    use crate::expression_rewriter::leave::rewrite_expr_resolved;
+    use tidb_expr::EvalErrorSql;
+
+    let schema = Schema::default();
+    let names = [];
+    let markers = BTreeMap::new();
+    let resolver = PlanScopeResolver::new(&schema, &names, &markers, SessionTimeZone::utc());
+    let rewrite = |name: &str| {
+        let expr = Expr::Collate {
+            expr: Box::new(Expr::String("a".to_owned())),
+            collation: name.to_owned(),
+        };
+        rewrite_expr_resolved(&expr, &resolver)
+    };
+    for (name, message) in [
+        ("utf8_roman_ci", "Unsupported collation when new collation is enabled: 'utf8_roman_ci'"),
+        ("no_such_collation", "Unknown collation: 'no_such_collation'"),
+    ] {
+        let error = rewrite(name).expect_err(name).to_sql_error();
+        assert_eq!(error.code, 1273);
+        assert_eq!(error.message, message);
+    }
+    rewrite("utf8mb4_bin").expect("implemented collation");
+}
+
+#[test]
 fn plan_scope_resolver_uses_the_statement_connection_collation() {
     let schema = Schema::default();
     let names = [];
