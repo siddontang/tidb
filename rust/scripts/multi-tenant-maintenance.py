@@ -15,7 +15,7 @@ import importlib.util
 import os
 import re
 from tempfile import TemporaryDirectory
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 from zipfile import ZipFile
 from pathlib import Path
 import sys
@@ -117,7 +117,7 @@ class Maintenance(w.Workloads):
             self.assertTrue(w.query(conn, "SELECT @@tidb_last_plan_replayer_token") == ((token,),))
             # A presigned result can include a query string. Use only its
             # file name, as recorded in mysql.plan_replayer_status.
-            name = urlsplit(token).path.rsplit("/", 1)[-1]
+            name = unquote(urlsplit(token).path.rsplit("/", 1)[-1])
             self.assertTrue(re.fullmatch(r"replayer_[A-Za-z0-9_=-]+_[0-9]+[.]zip", name))
             return name
 
