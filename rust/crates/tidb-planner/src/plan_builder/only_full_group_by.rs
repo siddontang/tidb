@@ -590,6 +590,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
     pub fn check_order_by_in_distinct_ast(
         &self,
         select: &SelectStmt,
+        source_schema: &tidb_expr::schema::Schema,
         names: &[FieldName],
     ) -> Result<(), PlanError> {
         if !self.only_full_group_by || !select.distinct || select.order_by.is_empty() {
@@ -659,10 +660,13 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                 if reported_offsets.contains(&offset) {
                     continue;
                 }
-                return Err(err_field_in_order_not_select(
-                    index + 1,
-                    &qualified_name(offset, names),
-                ));
+                // Go checkOrderByInDistinct reports col.OrigName. The FROM
+                // schema keeps that name through table and column aliases.
+                let column = source_schema
+                    .columns
+                    .get(offset)
+                    .map_or("", |col| col.orig_name.as_str());
+                return Err(err_field_in_order_not_select(index + 1, column));
             }
             // An aggregate reads no bare column of its own, so it reaches here
             // with nothing collected.

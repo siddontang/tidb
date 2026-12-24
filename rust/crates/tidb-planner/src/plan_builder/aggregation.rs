@@ -1610,9 +1610,10 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         items: &[OrderItem],
         markers: &BTreeMap<MarkerKind, Vec<Column>>,
         select: &SelectStmt,
+        source_schema: &Schema,
         names: &[FieldName],
     ) -> Result<LogicalPlan, PlanError> {
-        self.check_order_by_in_distinct_ast(select, names)?;
+        self.check_order_by_in_distinct_ast(select, source_schema, names)?;
         let sorted = self.build_sort(plan, items, markers)?;
         Ok(self.replace_grouping_func_in_sort(sorted))
     }

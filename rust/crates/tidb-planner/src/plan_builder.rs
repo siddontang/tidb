@@ -6460,7 +6460,7 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
         // `None` arm is its `buildTableDual`.
         let mut plan = self.build_table_refs(select.from.as_ref())?;
         self.check_lock_clause_mview_targets(select)?;
-        let (_, source_names) = snapshot_schema_and_names(&plan);
+        let (source_schema, source_names) = snapshot_schema_and_names(&plan);
 
         // `:4348` `unfoldWildStar`, then `:4360` `resolveGbyExprs` — GROUP BY
         // is resolved against the SOURCE scope and the written select list,
@@ -6905,7 +6905,14 @@ impl<S: TableSource, C: Columns> PlanBuilder<'_, S, C> {
                     })
                     .collect();
                 plan = if self.only_full_group_by {
-                    self.build_sort_with_check(plan, &items, &markers, select, &source_names)?
+                    self.build_sort_with_check(
+                        plan,
+                        &items,
+                        &markers,
+                        select,
+                        &source_schema,
+                        &source_names,
+                    )?
                 } else {
                     self.build_sort(plan, &items, &markers)?
                 };

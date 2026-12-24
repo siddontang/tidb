@@ -994,6 +994,22 @@ fn test_distinct_refuses_an_order_by_the_select_list_does_not_report() {
     build("SELECT DISTINCT b FROM t ORDER BY b");
 }
 
+#[test]
+fn distinct_order_by_error_names_the_original_table() {
+    // Go checkOrderByInDistinct reports the column's OrigName, even when
+    // the offending column is part of a larger ORDER BY expression.
+    for sql in [
+        "SELECT DISTINCT x.b FROM (SELECT b, c AS d FROM t) AS x ORDER BY x.d",
+        "SELECT DISTINCT b FROM t ORDER BY c",
+        "SELECT DISTINCT x.b FROM t AS x ORDER BY x.c",
+        "SELECT DISTINCT x.b FROM t AS x ORDER BY x.b + x.c",
+    ] {
+        let message = build_err(sql);
+        assert!(message.contains("references column 'test.t.c'"), "{message}");
+    }
+    build("SELECT DISTINCT x.b FROM t AS x ORDER BY x.b");
+}
+
 // ***** the pieces, in isolation *****
 
 #[test]
