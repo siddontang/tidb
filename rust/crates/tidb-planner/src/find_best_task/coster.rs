@@ -40,6 +40,7 @@
 //!   [`crate::find_best_task`]'s own model — price as the sum of their
 //!   children, conservative and shape-neutral.
 
+mod actual;
 mod ver1;
 
 use tidb_planner_property::stats_info::HistCollExt as _;
@@ -48,7 +49,7 @@ use tidb_planner_costusage::{CostVer2, PlanCostOption};
 use tidb_planner_core_operator_physicalop::PhysicalPlan;
 use tidb_planner_core_base::PlanError;
 use crate::plan_cost_ver2::{
-    exchange_receiver_cost, filter_cost, hash_agg_cost, hash_join_cost, index_join_cost,
+    exchange_receiver_cost, selection_cost, hash_agg_cost, hash_join_cost, index_join_cost,
     merge_join_cost, net_cost, projection_cost, sort_cost, stream_agg_cost, top_n_cost,
     CostFactorVars, CostSessionOpts, HashAggInput, HashJoinInput, IndexJoinInput, NetOwner,
     Ver2Factors,
@@ -90,6 +91,8 @@ pub struct Ver2Coster {
     cost_option: Option<tidb_planner_costusage::PlanCostOption>,
     /// Go `getPlanCost`'s version switch (see [`CostEnv::ver1`]).
     ver1: Option<crate::plan_cost_ver1::Ver1Factors>,
+    // Runtime counts belong to this EXPLAIN only, keyed like explain_costs.
+    actual_rows: Option<std::rc::Rc<hashbrown::HashMap<usize, actual::ActualRows>>>,
     // Go stores costs on physical nodes. EXPLAIN uses a temporary cache over
     // its immutable retained tree so child rendering reuses recursive costs.
     explain_costs: Option<std::rc::Rc<std::cell::RefCell<hashbrown::HashMap<usize, CostVer2>>>>,
@@ -174,6 +177,7 @@ impl Ver2Coster {
             index_force: false,
             cost_option: None,
             ver1: None,
+            actual_rows: None,
             explain_costs: None,
         }
     }
@@ -189,6 +193,7 @@ impl Ver2Coster {
             index_force: false,
             cost_option: None,
             ver1: env.ver1.clone(),
+            actual_rows: None,
             explain_costs: None,
         }
     }
@@ -267,7 +272,10 @@ impl Ver2Coster {
     }
 
 
-    fn rows(plan: &PhysicalPlan) -> f64 {
+    fn rows(&self, plan: &PhysicalPlan) -> f64 {
+        if let Some(rows) = self.actual(plan) {
+            return rows.per_probe;
+        }
         crate::plan_cost_ver2::cardinality(plan.stats_info().map_or(1.0, |stats| stats.row_count()))
     }
 
@@ -385,7 +393,10 @@ impl Ver2Coster {
         // Go: "p.PlanCostVer2 = ...; p.PlanCostInit = true", on every pricing,
         // so a cop task priced by `getTaskPlanCost` keeps that cost when the
         // reader built from it prices it again.
-        plan.base().plan_cost_ver2.set(cost.clone());
+        // Runtime costs must never replace estimates on a reusable plan.
+        if self.actual_rows.is_none() {
+            plan.base().plan_cost_ver2.set(cost.clone());
+        }
         cost
     }
 
@@ -395,7 +406,7 @@ impl Ver2Coster {
         task_type: TaskType,
         is_child_of_inl: Option<bool>,
     ) -> CostVer2 {
-        let rows = Self::rows(plan);
+        let rows = self.rows(plan);
         match plan {
             // `getPlanCostVer24PhysicalTableScan`, Go's own body over the
             // ported input struct: this slice's scans carry full ranges and
@@ -515,7 +526,7 @@ impl Ver2Coster {
                 let child_rows = reader
                     .table_plan
                     .as_deref()
-                    .map_or(rows, |plan| Self::rows(plan));
+                    .map_or(rows, |plan| self.rows(plan));
                 let child_task_type =
                     if reader.store_type == tidb_kv::store_type::StoreType::TiFlash {
                         TaskType::Mpp
@@ -593,11 +604,11 @@ impl Ver2Coster {
                 let mut index_rows = reader
                     .index_plan
                     .as_deref()
-                    .map_or(rows, |plan| Self::rows(plan));
+                    .map_or(rows, |plan| self.rows(plan));
                 let mut table_rows = reader
                     .table_plan
                     .as_deref()
-                    .map_or(rows, |plan| Self::rows(plan));
+                    .map_or(rows, |plan| self.rows(plan));
                 if let Some(pushed) = &reader.pushed_limit {
                     // Go clamps both sides to the pushed count.
                     index_rows = index_rows.min(pushed.count as f64);
@@ -705,7 +716,7 @@ impl Ver2Coster {
                 let child_rows = reader
                     .index_plan
                     .as_deref()
-                    .map_or(rows, |plan| Self::rows(plan));
+                    .map_or(rows, |plan| self.rows(plan));
                 let inner = reader.index_plan.as_deref().map_or_else(
                     || tidb_planner_costusage::ZERO_COST_VER2,
                     |plan| self.price(plan, TaskType::CopSingleRead),
@@ -734,7 +745,7 @@ impl Ver2Coster {
             PhysicalPlan::IndexMergeReader(reader) => {
                 let side = |plan: &PhysicalPlan, is_child_of_inl: bool| {
                     crate::plan_cost_ver2::IndexMergeSide {
-                        rows: Self::rows(plan).max(crate::plan_cost_ver2::MIN_NUM_ROWS),
+                        rows: self.rows(plan).max(crate::plan_cost_ver2::MIN_NUM_ROWS),
                         row_size: Self::row_size(plan),
                         child_cost: self.price_with_scan_context(
                             plan,
@@ -772,7 +783,7 @@ impl Ver2Coster {
                 // Go `getPlanCostVer24PhysicalTopN` indexes
                 // `p.Children()[0]` for the child cardinality
                 // (`plan_cost_ver2.go:561`).
-                let child_rows = Self::rows(&plan.children()[0]);
+                let child_rows = self.rows(&plan.children()[0]);
                 let by_scalar: Vec<bool> = topn
                     .by_items
                     .iter()
@@ -805,7 +816,7 @@ impl Ver2Coster {
                 // Go `getPlanCostVer24PhysicalTopN` indexes
                 // `p.Children()[0]` for the child cardinality
                 // (`plan_cost_ver2.go:561`).
-                let child_rows = Self::rows(&plan.children()[0]);
+                let child_rows = self.rows(&plan.children()[0]);
                 let by_scalar = sort
                     .by_items
                     .iter()
@@ -835,19 +846,16 @@ impl Ver2Coster {
                         matches!(cond, tidb_expr::expression::Expression::ScalarFunction(_))
                     })
                     .collect();
-                // Go `getPlanCostVer24PhysicalTopN` indexes
-                // `p.Children()[0]` for the child cardinality
-                // (`plan_cost_ver2.go:561`).
-                let child_rows = Self::rows(&plan.children()[0]);
-                tidb_planner_costusage::sum_cost_ver2(&[
-                    self.children_cost(plan, task_type, is_child_of_inl),
-                    filter_cost(
-                        self.cost_option(),
-                        child_rows,
-                        &is_scalar,
-                        self.factors.task_cpu(task_type),
-                    ),
-                ])
+                // Go prices the filter first, then the single child. Folding
+                // the child into a zero cost adds a spurious pair of parentheses.
+                let child = &plan.children()[0];
+                selection_cost(
+                    self.cost_option(),
+                    self.rows(child),
+                    &is_scalar,
+                    self.factors.task_cpu(task_type),
+                    &self.price_with_scan_context(child, task_type, is_child_of_inl),
+                )
             }
             // `getPlanCostVer24PhysicalProjection` (concurrency divisor
             // narrows).
@@ -864,7 +872,7 @@ impl Ver2Coster {
                 // and not the projection's own (scaled) estimate.
                 projection_cost(
                     self.cost_option(),
-                    Self::rows(&plan.children()[0]),
+                    self.rows(&plan.children()[0]),
                     &is_scalar,
                     self.factors.task_cpu(task_type),
                     self.session.projection_concurrency,
@@ -877,7 +885,7 @@ impl Ver2Coster {
                 // Go `getPlanCostVer24PhysicalTopN` indexes
                 // `p.Children()[0]` for the child cardinality
                 // (`plan_cost_ver2.go:561`).
-                let child_rows = Self::rows(&plan.children()[0]);
+                let child_rows = self.rows(&plan.children()[0]);
                 // Go's pruned group-less aggregate carries NO group-by items
                 // (the pruning removes constants without a placeholder), so
                 // its group cost is zero; the Constant(1) placeholder is not
@@ -910,7 +918,7 @@ impl Ver2Coster {
                 // Go `getPlanCostVer24PhysicalTopN` indexes
                 // `p.Children()[0]` for the child cardinality
                 // (`plan_cost_ver2.go:561`).
-                let child_rows = Self::rows(&plan.children()[0]);
+                let child_rows = self.rows(&plan.children()[0]);
                 // The same placeholder-stripping as the StreamAgg arm: the
                 // Constant(1) is not a grouping column on go master either.
                 let group_scalar: Vec<bool> = agg
@@ -948,7 +956,9 @@ impl Ver2Coster {
                     // how Go picks the serial root StreamAgg.
                     self.session.hashagg_final_concurrency,
                     task_type,
-                    &self.children_cost(plan, task_type, is_child_of_inl),
+                    // HashAgg has one child. As for Selection, summing that
+                    // child with zero would wrap its formula a second time.
+                    &self.price_with_scan_context(&plan.children()[0], task_type, is_child_of_inl),
                 )
             }
             PhysicalPlan::MergeJoin(join) => {
@@ -973,7 +983,7 @@ impl Ver2Coster {
                 let right_cost = self.price_with_scan_context(right, task_type, is_child_of_inl);
                 merge_join_cost(
                     self.cost_option(),
-                    (Self::rows(left), Self::rows(right)),
+                    (self.rows(left), self.rows(right)),
                     (&left_conditions, &right_conditions, &other_conditions),
                     (join.left_join_keys.len(), join.right_join_keys.len()),
                     (
@@ -1027,8 +1037,8 @@ impl Ver2Coster {
                 hash_join_cost(
                     self.cost_option(),
                     HashJoinInput {
-                        build_rows: Self::rows(build),
-                        probe_rows: Self::rows(probe),
+                        build_rows: self.rows(build),
+                        probe_rows: self.rows(probe),
                         build_row_size: Self::row_size(build),
                         num_build_keys: build_keys.len(),
                         num_probe_keys: probe_keys.len(),
@@ -1066,8 +1076,8 @@ impl Ver2Coster {
                 let probe_cost = self.price(probe, task_type);
                 crate::plan_cost_ver2::apply_cost(
                     self.cost_option(),
-                    Self::rows(build),
-                    Self::rows(probe),
+                    self.rows(build),
+                    self.rows(probe),
                     (
                         &scalar_flags(&apply.hash_join.left_conditions),
                         &scalar_flags(&apply.hash_join.right_conditions),
@@ -1103,7 +1113,7 @@ impl Ver2Coster {
             ),
             PhysicalPlan::BatchPointGet(point) => crate::plan_cost_ver2::point_get_cost(
                 self.cost_option(),
-                Self::rows(plan),
+                self.rows(plan),
                 Self::row_size(plan),
                 &self.factors.tidb_to_kv_net,
                 point.access_cols.is_some(),
@@ -1153,9 +1163,9 @@ impl Ver2Coster {
                     self.cost_option(),
                     IndexJoinInput {
                         is_temporary: plan_is_temporary(plan),
-                        build_rows: Self::rows(build),
+                        build_rows: self.rows(build),
                         build_row_size: Self::row_size(build),
-                        probe_rows_one: Self::rows(probe),
+                        probe_rows_one: self.rows(probe),
                         probe_row_size: Self::row_size(probe),
                         // Go `constructIndexJoinStatic` fills `BasePhysicalJoin`'s
                         // `OuterJoinKeys`/`InnerJoinKeys` and leaves

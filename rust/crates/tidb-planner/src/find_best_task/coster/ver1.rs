@@ -15,9 +15,7 @@
 //! Go `pkg/planner/core/plan_cost_ver1.go`: each operator's
 //! `getPlanCostVer14<Operator>` and `getCost4<Operator>` over the enum tree,
 //! the costs [`super::Ver2Coster`] answers when the session runs cost model
-//! version 1. Go's `CostFlagUseTrueCardinality` (runtime row counts, for
-//! `EXPLAIN ANALYZE FORMAT = 'true_card_cost'`) is not read: costs use the
-//! estimates, as every planning-time call does.
+//! version 1. Only true_card_cost supplies runtime row counts.
 
 use tidb_kv::store_type::StoreType;
 use tidb_planner_core_base::LogicalJoinType;
@@ -156,6 +154,7 @@ impl Ver2Coster {
     /// Go `GetPlanCostVer1(taskType, option)` dispatched per operator.
     pub(super) fn price_ver1(&self, plan: &PhysicalPlan, task_type: TaskType, f: &Ver1Factors) -> f64 {
         let s = &self.session;
+        let card = |p: &PhysicalPlan| self.actual(p).map_or_else(|| card(p), |rows| rows.per_probe);
         match plan {
             PhysicalPlan::Selection(sel) => {
                 let cpu_factor = match task_type {
@@ -317,9 +316,13 @@ impl Ver2Coster {
                 let outer = &plan.children()[1 - join.inner_child_idx];
                 let inner = &plan.children()[join.inner_child_idx];
                 let outer_cost = self.child_ver1(outer, task_type);
-                let inner_cost = self.child_ver1(inner, task_type);
+                let mut inner_cost = self.child_ver1(inner, task_type);
                 let mut outer_cnt = card(outer);
-                let inner_cnt = card(inner);
+                let mut inner_cnt = card(inner);
+                if self.actual_rows.is_some() && outer_cnt > 0.0 {
+                    inner_cost /= outer_cnt;
+                    inner_cnt /= outer_cnt;
+                }
                 let mut cpu_cost = 0.0;
                 if join.left_conditions.len() + join.right_conditions.len() > 0 {
                     cpu_cost += f.cpu * outer_cnt;
@@ -335,6 +338,9 @@ impl Ver2Coster {
                 let mut num_pairs = outer_cnt * inner_cnt;
                 if is_semi(join.join_type) {
                     num_pairs = if join.other_conditions.is_empty() { 0.0 } else { num_pairs * 0.5 };
+                }
+                if let Some(rows) = self.actual(plan) {
+                    num_pairs = rows.total;
                 }
                 if matches!(plan, PhysicalPlan::IndexHashJoin(_)) {
                     // getCost4PhysicalIndexHashJoin
@@ -397,6 +403,9 @@ impl Ver2Coster {
                 if is_semi(join.join_type) {
                     num_pairs = if join.other_conditions.is_empty() { 0.0 } else { num_pairs * 0.5 };
                 }
+                if let Some(rows) = self.actual(plan) {
+                    num_pairs = rows.total;
+                }
                 let mut probe_cost = num_pairs * f.cpu;
                 let mut cpu_cost = 0.0;
                 if join.left_conditions.len() + join.right_conditions.len() > 0 {
@@ -440,6 +449,9 @@ impl Ver2Coster {
                 let mut num_pairs = self.full_join_row_count(left, right, &join.left_join_keys, &join.right_join_keys);
                 if is_semi(join.join_type) {
                     num_pairs = if join.other_conditions.is_empty() { 0.0 } else { num_pairs * 0.5 };
+                }
+                if let Some(rows) = self.actual(plan) {
+                    num_pairs = rows.total;
                 }
                 let mut probe_cost = num_pairs * f.cpu;
                 let mut probe_disk_cost = num_pairs * f.disk * row_size;

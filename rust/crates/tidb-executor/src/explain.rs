@@ -537,6 +537,39 @@ fn explain_ru_rows(
     )
 }
 
+/// Go Explain.RenderResult reports the root formula and calibration data.
+/// BTreeMap keeps the same factor order as encoding/json.
+fn report_cost_trace(ctx: &crate::StmtContext, trace: &tidb_planner_costusage::CostTrace) {
+    use std::collections::BTreeMap;
+
+    fn factors(values: &BTreeMap<&str, f64>) -> String {
+        let fields = values.iter().map(|(key, value)| {
+            format!("{}:{}", tidb_stringutil::go_json_marshal(key), tidb_stringutil::go_json_float(*value))
+        });
+        format!("{{{}}}", fields.collect::<Vec<_>>().join(","))
+    }
+
+    ctx.append_warning_parts(1105, &format!("cost formula: {}", trace.formula()));
+    let costs: BTreeMap<_, _> = trace.factor_costs().iter().map(|(&key, &cost)| (key, cost)).collect();
+    ctx.append_warning_parts(1105, &format!("factor costs: {}", factors(&costs)));
+    // Go defaultVer2Factors.tolist excludes the specialized index factors.
+    let f = tidb_planner::plan_cost_ver2::Ver2Factors::default();
+    let mut weights = BTreeMap::new();
+    for factor in [
+        f.tidb_temp, f.tikv_scan, f.tikv_desc_scan, f.tiflash_scan, f.tidb_cpu,
+        f.tikv_cpu, f.tiflash_cpu, f.tidb_to_kv_net, f.tidb_to_flash_net,
+        f.tiflash_mpp_net, f.tidb_mem, f.tikv_mem, f.tiflash_mem, f.tidb_disk, f.tidb_request,
+    ] {
+        if factor.value() <= 0.0 {
+            continue;
+        }
+        if let Some(cost) = costs.get(factor.name()) {
+            weights.insert(factor.name(), *cost / factor.value());
+        }
+    }
+    ctx.append_warning_parts(1105, &format!("factor weights: {}", factors(&weights)));
+}
+
 fn render_physical_plan(
     eval_ctx: &dyn tidb_exprctx::Columns,
     statement_context: &crate::StmtContext,
@@ -610,7 +643,7 @@ fn render_physical_plan(
     let ignore_explain_id_suffix = matches!(format, ExplainFormat::Brief | ExplainFormat::PlanTree);
     let coster = (matches!(
         format,
-        ExplainFormat::Verbose | ExplainFormat::CostTrace
+        ExplainFormat::Verbose | ExplainFormat::CostTrace | ExplainFormat::TrueCardCost
     ))
     .then(|| {
         let coster = Ver2Coster::from_env(statement_context.optimizer_cost_env())
@@ -619,7 +652,21 @@ fn render_physical_plan(
                 statement_context.get_index_force(),
             )
             .with_explain_cache();
-        if matches!(format, ExplainFormat::CostTrace) {
+        if matches!(format, ExplainFormat::TrueCardCost) {
+            let flat = flatten_physical_plan(physical, false, scalar_subqueries);
+            let coster = coster.with_actual_rows(statement_context, &flat);
+            if matches!(physical, PhysicalPlan::Dml(_)) {
+                statement_context.append_warning_parts(
+                    1105, "'explain format=true_card_cost' cannot support this plan",
+                );
+            } else {
+                let root = coster.plan_cost(physical, tidb_planner_property::TaskType::Root, false);
+                if let Some(trace) = root.trace() {
+                    report_cost_trace(statement_context, trace);
+                }
+            }
+            coster
+        } else if matches!(format, ExplainFormat::CostTrace) {
             // go prices `ExplainFormatCostTrace` with
             // `CostFlagTrace` so every operator's `CostVer2` carries
             // its formula decomposition.

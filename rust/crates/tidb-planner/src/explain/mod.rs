@@ -481,6 +481,7 @@ impl Explain {
                 | ExplainFormat::PlanCache
                 | ExplainFormat::PlanTree
                 | ExplainFormat::CostTrace
+                | ExplainFormat::TrueCardCost
         ) {
             return Err(ExplainError::RendererUnavailable(self.format));
         }
@@ -518,13 +519,13 @@ fn render_operator(
             |estimated_rows| format!("{estimated_rows:.2}"),
         ));
     }
-    if matches!(format, ExplainFormat::Verbose | ExplainFormat::CostTrace) {
+    if matches!(format, ExplainFormat::Verbose | ExplainFormat::CostTrace | ExplainFormat::TrueCardCost) {
         row.push(operator.estimated_cost.map_or_else(
             || "N/A".to_owned(),
             |cost| format!("{cost:.2}"),
         ));
     }
-    if format == ExplainFormat::CostTrace {
+    if matches!(format, ExplainFormat::CostTrace | ExplainFormat::TrueCardCost) {
         // Go `getOperatorInfo`: `costFormula = "N/A"` unless the cost
         // carries a trace (a fast-path Point_Get's `ZeroCostVer2` has none).
         row.push(operator.cost_formula.clone().unwrap_or_else(|| "N/A".to_owned()));

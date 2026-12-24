@@ -3016,6 +3016,42 @@ fn a_pushed_where_keeps_its_cop_selection_under_the_partial_aggregate() {
     );
 }
 
+#[test]
+fn explain_analyze_true_card_cost_uses_executed_rows() {
+    let mut session = Session::new();
+    session.run("CREATE TABLE t (id INT PRIMARY KEY, v INT)").unwrap();
+    session.run("SET tidb_cost_model_version = 2").unwrap();
+    let plain = "EXPLAIN FORMAT='true_card_cost' SELECT * FROM t WHERE v > 2";
+    assert_eq!(session.run(plain).unwrap_err().to_mysql_error().code, 1105);
+    let sql = "EXPLAIN ANALYZE FORMAT='true_card_cost' SELECT * FROM t WHERE v > 2";
+    for (input, output) in [(0, 0), (4, 2)] {
+        if input != 0 {
+            session.run("INSERT INTO t VALUES (1,1),(2,2),(3,3),(4,10)").unwrap();
+        }
+        let rows = row_text(session.run(sql));
+        assert_eq!(rows.len(), 3);
+        assert!(rows.iter().all(|row| row.len() == 11));
+        assert_eq!(rows[0][4], output.to_string());
+        assert_eq!(rows[1][4], output.to_string());
+        assert_eq!(rows[2][4], input.to_string());
+        assert!(rows[1][3].starts_with(&format!("(cpu({input}*filters(1)")), "{rows:?}");
+        assert!(rows[1][3].ends_with(&format!(" + ({})", rows[2][3])), "{rows:?}");
+        assert!(rows[0][3].contains(&format!("net({output}*rowsize(")), "{rows:?}");
+        let warnings = row_text(session.run("SHOW WARNINGS"));
+        for label in ["cost formula: ", "factor costs: ", "factor weights: "] {
+            assert!(warnings.iter().any(|row| row[2].starts_with(label)), "{warnings:?}");
+        }
+    }
+    let rows = row_text(session.run(
+        "EXPLAIN ANALYZE FORMAT='true_card_cost' SELECT SUM(v) FROM t WHERE v > 2",
+    ));
+    for (i, row) in rows.iter().enumerate().filter(|(_, row)| row[0].contains("HashAgg")) {
+        let child = &rows[i + 1][3];
+        assert!(row[3].contains(&format!(" + ({child}) + ")), "{rows:?}");
+    }
+    assert!(rows.iter().any(|row| row[0].contains("HashAgg")), "{rows:?}");
+}
+
 /// `EXPLAIN ANALYZE <select>` really executes the query, and reports the
 /// REAL number of rows each operator produced -- not an estimate.
 ///

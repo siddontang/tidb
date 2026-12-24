@@ -47,6 +47,7 @@ pub fn planner_explain_format(format: ExplainFormat) -> PlannerExplainFormat {
         // Hint renders through the empty hint pair, never the row planner.
         ExplainFormat::Hint => PlannerExplainFormat::Row,
         ExplainFormat::CostTrace => PlannerExplainFormat::CostTrace,
+        ExplainFormat::TrueCardCost => PlannerExplainFormat::TrueCardCost,
         ExplainFormat::Json => PlannerExplainFormat::Json,
         ExplainFormat::PlanCache => PlannerExplainFormat::Row,
         // Both render through their own encoders in `render_physical_plan`.

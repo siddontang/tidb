@@ -42,6 +42,8 @@ pub enum ExplainFormat {
     /// port (`plan_cost_ver2.go`'s per-operator formula closures) and
     /// answers `renderer is not translated` until that lands.
     CostTrace,
+    /// Reprice the executed plan using runtime cardinalities.
+    TrueCardCost,
     /// Go's JSON plan report (`ExplainFormatJSON`): the row planner renders
     /// the plan tree as one JSON document per root.
     Json,
@@ -81,6 +83,8 @@ impl ExplainFormat {
             Some(Self::Hint)
         } else if format.eq_ignore_ascii_case("cost_trace") {
             Some(Self::CostTrace)
+        } else if format.eq_ignore_ascii_case("true_card_cost") {
+            Some(Self::TrueCardCost)
         } else if format.eq_ignore_ascii_case("json") {
             Some(Self::Json)
         } else if format.eq_ignore_ascii_case("plan_cache") {
