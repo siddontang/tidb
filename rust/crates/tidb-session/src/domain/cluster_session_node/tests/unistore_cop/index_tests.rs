@@ -1325,6 +1325,50 @@ fn index_join_inner_side_under_a_union_scan_updates_like_go() {
     session.node_conn().control_transaction("ROLLBACK").unwrap();
 }
 
+/// Like TestUpdateScanningHandles, but with enough batches for the inner
+/// worker to probe while UPDATE is writing earlier rows to the same buffer.
+#[test]
+fn index_join_update_keeps_one_buffer_snapshot_across_batches() {
+    let (stack, _users) = cop_backed_stack();
+    let mut session = stack.factory.open_session(session_context(1198)).unwrap();
+    for sql in [
+        "USE test",
+        "CREATE TABLE tij_batch (a INT PRIMARY KEY, b INT)",
+        "SET tidb_distsql_scan_concurrency = 1",
+        "SET tidb_index_lookup_join_concurrency = 1",
+        "SET tidb_projection_concurrency = 1",
+        "SET tidb_init_chunk_size = 1",
+        "SET tidb_max_chunk_size = 32",
+        "SET tidb_index_join_batch_size = 32",
+    ] {
+        rows(&mut session, sql);
+    }
+    let values = (2..=4096)
+        .map(|i| format!("({i},{i})"))
+        .collect::<Vec<_>>()
+        .join(",");
+    rows(&mut session, &format!("INSERT INTO tij_batch VALUES {values}"));
+    session.node_conn().control_transaction("BEGIN").unwrap();
+    rows(&mut session, "INSERT INTO tij_batch VALUES (1,1)");
+    let update = "UPDATE /*+ INL_JOIN(t1) */ tij_batch t1, (SELECT a, b FROM tij_batch) t2 \
+                  SET t1.b = t2.b WHERE t1.a = t2.a + 10";
+    let plan = displayed(rows(&mut session, &format!("EXPLAIN {update}"))).concat().join(" ");
+    assert!(plan.contains("IndexJoin") && plan.contains("UnionScan"), "{plan}");
+    rows(&mut session, update);
+    assert_eq!(
+        displayed(rows(
+            &mut session,
+            "SELECT COUNT(*), SUM(a > 10 AND a - b = 10), SUM(a <= 10 AND a = b) FROM tij_batch"
+        )),
+        [["4096", "4086", "10"]]
+    );
+    session.node_conn().control_transaction("ROLLBACK").unwrap();
+    assert_eq!(
+        displayed(rows(&mut session, "SELECT COUNT(*), SUM(a = b), MIN(a) FROM tij_batch")),
+        [["4095", "4095", "2"]]
+    );
+}
+
 /// The skyline's preferRange filter keeps an index path that serves a required
 /// order next to a table range scan that does not: a stream aggregation over
 /// `id < 10 GROUP BY k` reads the index `k` (the handle column answers the
