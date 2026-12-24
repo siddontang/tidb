@@ -593,6 +593,35 @@ fn order_by_a_marker_orders_by_position() {
     );
 }
 
+/// Go aggOrderByResolver names a bad parameter position with "?" even
+/// though an integer written in the query names the integer itself.
+#[test]
+fn group_concat_order_by_reports_the_parameter_marker() {
+    let mut session = Session::new();
+    session.run("CREATE TABLE t (a int PRIMARY KEY, name varchar(10))").unwrap();
+    session.run("INSERT INTO t VALUES (1,'a'),(2,'c'),(3,'b')").unwrap();
+    session
+        .run("PREPARE s FROM 'SELECT GROUP_CONCAT(name,a ORDER BY ? DESC,name) FROM t'")
+        .unwrap();
+    let execute = "EXECUTE s USING @n";
+    session.run("SET @n = 2").unwrap();
+    assert_eq!(row_text(session.run(execute)), [["b3,c2,a1"]]);
+    for value in [3, 0] {
+        session.run(&format!("SET @n = {value}")).unwrap();
+        let error = session.run(execute).unwrap_err().to_mysql_error();
+        assert_eq!(error.code, 1054);
+        assert_eq!(error.message, "Unknown column '?' in 'order clause'");
+    }
+    session.run("SET @n = 3.0").unwrap();
+    assert_eq!(row_text(session.run(execute)), [["a1,b3,c2"]]);
+    let error = session
+        .run("SELECT GROUP_CONCAT(name,a ORDER BY 3 DESC,name) FROM t")
+        .unwrap_err()
+        .to_mysql_error();
+    assert_eq!(error.code, 1054);
+    assert_eq!(error.message, "Unknown column '3' in 'order clause'");
+}
+
 /// A string parameter compared against an int column converts as a written
 /// literal would, and a hex parameter keeps its bytes: `SET @hex = 0x42`
 /// reports `B`, which a lossy text conversion could not.

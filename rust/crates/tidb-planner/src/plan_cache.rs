@@ -58,7 +58,7 @@ pub fn bind_parameters(
 ) -> Result<String, DriverError> {
     let stmt = tidb_parser::parse_with_sql_mode(sql, sql_mode)
         .map_err(|e| DriverError::from(tidb_util::misc::syntax_error(format!("{e:?}"))))?;
-    bind_statement(stmt, values).map(|stmt| stmt.restore())
+    bind_statement_inner(stmt, values, false).map(|stmt| stmt.restore())
 }
 
 /// Binds execute-time values into an already parsed prepared statement.
@@ -70,10 +70,18 @@ pub fn bind_parameters(
 ///
 /// SQL text has no literal for some values (a DATETIME, a TIME, a JSON): a
 /// statement given one keeps its markers and carries every value on them.
-pub fn bind_statement(mut stmt: Stmt, values: &[Datum]) -> Result<Stmt, DriverError> {
+pub fn bind_statement(stmt: Stmt, values: &[Datum]) -> Result<Stmt, DriverError> {
+    bind_statement_inner(stmt, values, true)
+}
+
+fn bind_statement_inner(
+    mut stmt: Stmt,
+    values: &[Datum],
+    keep_order_markers: bool,
+) -> Result<Stmt, DriverError> {
     let mut bound = 0usize;
     if values.iter().all(has_literal) {
-        bind_statement_markers(&mut stmt, values, &mut bound)?;
+        bind_statement_markers(&mut stmt, values, &mut bound, keep_order_markers)?;
     } else {
         install_statement_marker_values(&mut stmt, values, &mut bound)?;
     }
@@ -213,7 +221,7 @@ fn install_marker_values<T: tidb_ast::Visitable>(
     bound: &mut usize,
 ) -> Result<(), DriverError> {
     let mut failure = None;
-    walk_markers(node, &mut |expr| {
+    walk_bind_nodes(node, &mut |expr| {
         let tidb_ast::Expr::ParamMarker { order, state, .. } = expr else {
             return;
         };
@@ -265,7 +273,7 @@ impl PlanCacheParams {
     #[must_use]
     pub fn collect(stmt: &mut Stmt) -> Self {
         let mut params = Vec::new();
-        walk_markers(stmt, &mut |expr| {
+        walk_bind_nodes(stmt, &mut |expr| {
             if let tidb_ast::Expr::ParamMarker { order, state, .. } = expr {
                 params.push((*order, state.share()));
             }
@@ -340,8 +348,9 @@ pub fn marker_walks() -> u64 {
     MARKER_WALKS.with(std::cell::Cell::get)
 }
 
-/// Walks a statement's expressions, applying `visit` to every marker.
-fn walk_markers<T: tidb_ast::Visitable>(node: &mut T, visit: &mut dyn FnMut(&mut tidb_ast::Expr)) {
+/// Visits markers and their enclosing GROUP_CONCAT calls. The call is
+/// visited first so the binder knows which markers are direct sort keys.
+fn walk_bind_nodes<T: tidb_ast::Visitable>(node: &mut T, visit: &mut dyn FnMut(&mut tidb_ast::Expr)) {
     #[cfg(any(test, feature = "test-util"))]
     MARKER_WALKS.with(|walks| walks.set(walks.get() + 1));
     struct MarkerVisitor<'a> {
@@ -350,13 +359,18 @@ fn walk_markers<T: tidb_ast::Visitable>(node: &mut T, visit: &mut dyn FnMut(&mut
 
     impl tidb_ast::Visitor for MarkerVisitor<'_> {
         fn enter(&mut self, node: &mut dyn std::any::Any) -> bool {
-            let Some(expr @ tidb_ast::Expr::ParamMarker { .. }) =
-                node.downcast_mut::<tidb_ast::Expr>()
-            else {
-                return false;
-            };
-            (self.visit)(expr);
-            true
+            use tidb_ast::Expr;
+            match node.downcast_mut::<Expr>() {
+                Some(expr @ Expr::ParamMarker { .. }) => {
+                    (self.visit)(expr);
+                    true
+                }
+                Some(expr @ Expr::GroupConcat { .. }) => {
+                    (self.visit)(expr);
+                    false
+                }
+                _ => false,
+            }
         }
 
         fn leave(&mut self, _node: &mut dyn std::any::Any) -> bool {
@@ -367,7 +381,7 @@ fn walk_markers<T: tidb_ast::Visitable>(node: &mut T, visit: &mut dyn FnMut(&mut
     tidb_ast::Visitable::accept(node, &mut MarkerVisitor { visit });
 }
 
-/// [`walk_markers`] over a statement that stays as it is.
+/// Reads markers on a statement that stays as it is.
 fn read_markers(stmt: &Stmt, visit: &mut dyn FnMut(&tidb_ast::Expr)) {
     #[cfg(any(test, feature = "test-util"))]
     MARKER_WALKS.with(|walks| walks.set(walks.get() + 1));
@@ -392,20 +406,42 @@ fn read_markers(stmt: &Stmt, visit: &mut dyn FnMut(&tidb_ast::Expr)) {
     tidb_ast::Visitable::accept_ref(stmt, &mut MarkerReader { visit });
 }
 
-/// Replaces each marker with its value, in the parser's own left-to-right
-/// marker order.
+/// Bind literals in parser order. Go's aggOrderByResolver needs the
+/// marker itself for a GROUP_CONCAT position: an out-of-range position
+/// names `?`, even on an uncached execution. Text restore still needs literals.
 fn bind_statement_markers<N: tidb_ast::Visitable>(
     stmt: &mut N,
     values: &[Datum],
     bound: &mut usize,
+    keep_order_markers: bool,
 ) -> Result<(), DriverError> {
+    use tidb_ast::Expr;
     let mut failure = None;
-    walk_markers(stmt, &mut |expr| {
-        let order = match expr {
-            tidb_ast::Expr::ParamMarker { order, .. } => *order,
-            _ => return,
+    let mut positions = std::collections::BTreeSet::new();
+    let mut retained = 0;
+    walk_bind_nodes(stmt, &mut |expr| {
+        if let Expr::GroupConcat { order_by, .. } = expr {
+            if keep_order_markers {
+                for item in order_by {
+                    if let Expr::ParamMarker { order, .. } = &item.expr {
+                        positions.insert(*order);
+                    }
+                }
+            }
+            return;
+        }
+        let Expr::ParamMarker { order, state, .. } = expr else {
+            return;
         };
-        match values.get(order) {
+        match values.get(*order) {
+            Some(value @ (Datum::Int(0..) | Datum::UInt(_))) if positions.remove(order) => {
+                // Other markers become literals. Keep the bound copy's
+                // remaining slots dense for bound_parameter_values.
+                state.write(|state| set_marker_value(state, value));
+                *order = retained;
+                retained += 1;
+                *bound += 1;
+            }
             Some(value) => match datum_to_literal(value) {
                 Ok(literal) => {
                     *expr = literal;
@@ -515,6 +551,23 @@ mod tests {
             assert!(walked.is_err(), "{values:?}");
             assert_eq!(first_params.bind(&values).map_err(|error| format!("{error:?}")), walked, "{values:?}");
         }
+    }
+
+    #[test]
+    fn aggregate_positions_keep_their_values_across_literal_substitution() {
+        let sql = "SELECT ?, GROUP_CONCAT(a, b ORDER BY ?, ? + 1, ?) FROM t WHERE a > ?";
+        let values = [Datum::Int(9), Datum::Int(2), Datum::Int(8), Datum::UInt(1), Datum::Int(0)];
+        let stmt = super::bind_statement(tidb_parser::parse(sql).unwrap(), &values).unwrap();
+        let retained = super::bound_parameter_values(&stmt).unwrap().unwrap();
+        assert_eq!(&*retained, &[Datum::Int(2), Datum::UInt(1)]);
+        let mut mixed = values.clone();
+        mixed[0] = Datum::Duration(Default::default());
+        let stmt = super::bind_statement(tidb_parser::parse(sql).unwrap(), &mixed).unwrap();
+        let retained = super::bound_parameter_values(&stmt).unwrap().unwrap();
+        assert_eq!(&*retained, &mixed[..]);
+        let mode = tidb_lexer::SqlMode::default();
+        let text = bind_parameters(sql, &values, mode).unwrap();
+        assert_eq!(parameter_count(&text, mode).unwrap(), 0);
     }
 
     #[test]
