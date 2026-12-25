@@ -446,17 +446,21 @@ impl DomainSessions for Domain {
             session.set_global_config_syncer(Arc::clone(syncer));
         }
         session.set_index_usage_collector(self.stats_usage.index_usage_collector());
-        if self
-            .stats_usage_workers
-            .get()
-            .is_some_and(|workers| workers.flush_on_drop)
+        // Go CreateSession attaches the delta collector only while the
+        // domain updates statistics. A zero lease still loads statistics,
+        // but must not collect deltas for FLUSH STATS_DELTA or ANALYZE.
+        // Test stacks without a worker set drive their collectors manually.
+        let workers = self.stats_usage_workers.get();
+        if workers.is_none_or(|workers| workers.flush_on_drop) {
+            session.set_stats_collector(self.stats_usage.new_session_stats_item());
+        }
+        if workers.is_some_and(|workers| workers.flush_on_drop)
             && tidb_config::config_tree::config::get_global_config().enable_collect_execution_info
         {
             session.set_session_index_usage_collector(
                 self.stats_usage.new_session_index_usage_collector(),
             );
         }
-        session.set_stats_collector(self.stats_usage.new_session_stats_item());
         session.attach_pushdown_blacklists(self.pushdown_blacklists.clone());
         session.set_data_lock_waits_provider(self.data_lock_waits.clone());
         session.set_tiflash_system_table_client(Arc::new(
