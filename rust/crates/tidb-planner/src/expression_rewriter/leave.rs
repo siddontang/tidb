@@ -1493,6 +1493,16 @@ fn rewrite_leaf_literal(
             let arg = rewrite_expr_resolved(collated, resolver)?;
             let name = collation.to_ascii_lowercase();
             let Some(collation) = tidb_charset::Collation::from_name(&name) else {
+                // Go collate.GetCollationByName distinguishes a registered
+                // collation with no implementation from an unknown name.
+                if let Err(tidb_datatype::CollationError::UnsupportedCollation(name)) =
+                    tidb_datatype::get_supported_collation_by_name(&name)
+                {
+                    return Err(EvalError::Conversion(
+                        tidb_datatype::collate_errors::ERR_UNSUPPORTED_COLLATION
+                            .gen_with_stack_by_args(&[name.into()]),
+                    ));
+                }
                 return Err(EvalError::UnknownCollation(name));
             };
             let wraps_cast = matches!(arg, Expression::Column(_))
