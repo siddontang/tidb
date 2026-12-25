@@ -302,6 +302,8 @@ show warnings
 select date_add('01x-01-01',interval 1 day)
 => RS NULL
 ## interval_arithmetic_of_columns
+set time_zone='+00:00'
+set @@timestamp=1798113600
 create table q(id int primary key,s varchar(40),tm time, big time, n double)
 insert into q values(1,'x','10:00:00','838:00:00',900)
 select date_add(tm,interval '900:0' hour_minute) from q
