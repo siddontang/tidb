@@ -3152,14 +3152,17 @@ fn the_slow_log_reports_lock_keys_time_like_go() {
 fn the_summary_plans_carry_the_statements_runtime_stats_like_go() {
     let (stack, _users) = cop_backed_stack();
     let mut session = stack.factory.open_session(session_context(1146)).unwrap();
+    // Another test runs SELECT * FROM t WHERE b > 0. The statement summary
+    // groups queries by digest, so the e21 comment alone cannot keep our
+    // sample separate when both tests run in the same process.
     for sql in [
         "USE test",
-        "create table t (id int primary key, b int)",
-        "insert into t values (1,0),(2,5),(3,0)",
+        "create table t_e21 (id int primary key, b int)",
+        "insert into t_e21 values (1,0),(2,5),(3,0)",
     ] {
         session.node_conn().execute_write(sql).unwrap();
     }
-    rows(&mut session, "select /* e21 */ * from t where b > 0");
+    rows(&mut session, "select /* e21 */ * from t_e21 where b > 0");
     let decoded = |session: &mut crate::Session, column: &str, separator: char| -> Vec<Vec<String>> {
         let sql = format!(
             "select {column} from information_schema.statements_summary \
@@ -3205,7 +3208,7 @@ fn the_summary_plans_carry_the_statements_runtime_stats_like_go() {
             "cop[tikv]",
             "",
             "tikv_task:{time:D, loops:0}, scan_detail: {total_process_keys: 3, rocksdb: {block: {}}}",
-            "gt(test.t.b, 0)",
+            "gt(test.t_e21.b, 0)",
             "N/A",
             "N/A",
         ]
@@ -3218,7 +3221,7 @@ fn the_summary_plans_carry_the_statements_runtime_stats_like_go() {
             "4070000.00",
             "3",
             "cop[tikv]",
-            "table:t",
+            "table:t_e21",
             "tikv_task:{time:D, loops:0}",
             "keep order:false, stats:pseudo",
             "N/A",
@@ -3235,8 +3238,8 @@ fn the_summary_plans_carry_the_statements_runtime_stats_like_go() {
         [
             ["id", "task", "estRows", "operator info", "actRows", "memory", "disk"],
             ["TableReader_7", "root", "3333.33", "data:Selection_6", "1", "256 Bytes", "N/A"],
-            ["└─Selection_6", "cop[tikv]", "3333.33", "gt(test.t.b, 0)", "1", "N/A", "N/A"],
-            ["└─TableFullScan_5", "cop[tikv]", "10000", "table:t, keep order:false, stats:pseudo", "3", "N/A", "N/A"],
+            ["└─Selection_6", "cop[tikv]", "3333.33", "gt(test.t_e21.b, 0)", "1", "N/A", "N/A"],
+            ["└─TableFullScan_5", "cop[tikv]", "10000", "table:t_e21, keep order:false, stats:pseudo", "3", "N/A", "N/A"],
         ]
     );
     assert_eq!(encoded[3][5], "tikv_task:{time:D, loops:0}");
