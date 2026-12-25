@@ -173,3 +173,5 @@ Areas, to keep two people out of the same files:
 - [ ] No moved or reformatted upstream code, no edit of upstream's records.
 - [ ] Dependency changes and vendored-client changes are not mixed in.
 - [ ] Section 5.9 of the design is updated if an item's status changed.
+
+<!-- CI test pull request for #21, do not merge. -->
