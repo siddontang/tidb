@@ -1154,7 +1154,7 @@ pub struct PlanScopeResolver<'a> {
     /// Go `FindFieldName`'s errNonUniq side-channel: the Option-only resolve
     /// contract cannot raise, so an ambiguous path records its written name
     /// here and the rewrite caller swaps the 1054 fall-through for 1052.
-    ambiguous_column: std::cell::RefCell<Option<String>>,
+    ambiguous_column: std::cell::RefCell<Option<(String, tidb_ast::Name)>>,
     /// Go `preserveMaskingDependencies` with `b.maskingSources`.
     masking_sources: Option<&'a tidb_expr::substitute_source::SubstituteSources>,
     /// The builder's [`PlanBuilder::pending_state_writes`], which
@@ -1383,8 +1383,10 @@ impl<'a> PlanScopeResolver<'a> {
         if self.ambiguous_column.borrow().is_some() {
             return;
         }
-        if let Some(display) = field_name_ambiguity(names, path) {
-            *self.ambiguous_column.borrow_mut() = Some(display);
+        if let (Some(display), Some(column)) = (field_name_ambiguity(names, path), path.last()) {
+            // Keep the full path for matching, but report only the identifier
+            // as Go toColumn does. A quoted identifier can itself contain dots.
+            *self.ambiguous_column.borrow_mut() = Some((display, column.clone()));
         }
     }
 
@@ -2672,13 +2674,14 @@ impl<'a, S: TableSource, C: Columns> PlanBuilder<'a, S, C> {
         // recorded this very column as ambiguous.
         match rewrite_expr_resolved(expr, &resolver) {
             Ok(rewritten) => Ok(rewritten),
-            Err(EvalError::UnknownColumnInClause(column, _))
-                if resolver.ambiguous_column.borrow().as_deref() == Some(column.as_str()) =>
-            {
-                Err(PlanError::from(
-                    tidb_plannererrors::ERR_AMBIGUOUS
-                        .gen_with_stack_by_args(&[column.into(), "field list".into()]),
-                ))
+            Err(EvalError::UnknownColumnInClause(column, clause)) => {
+                match resolver.ambiguous_column.take() {
+                    Some((path, name)) if path == column => Err(PlanError::from(
+                        tidb_plannererrors::ERR_AMBIGUOUS
+                            .gen_with_stack_by_args(&[name.as_str().into(), "field list".into()]),
+                    )),
+                    _ => Err(PlanError::from(EvalError::UnknownColumnInClause(column, clause))),
+                }
             }
             Err(error) => Err(PlanError::from(error)),
         }

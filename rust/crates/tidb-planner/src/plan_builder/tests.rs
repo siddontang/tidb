@@ -222,6 +222,23 @@ fn parse_select(sql: &str) -> SelectStmt {
     }
 }
 
+#[test]
+fn ambiguous_field_names_only_the_column() {
+    let harness = Harness::new();
+    for (reference, alias, column) in [
+        ("x.a", "a", "a"),
+        ("x.`a.b`", "`a.b`", "a.b"),
+        ("a", "a", "a"),
+    ] {
+        let sql = format!("select {reference} from (select 1 as {alias}) x, (select 2 as {alias}) x");
+        let mut builder = harness.builder();
+        builder.oracle_mode = true;
+        let error = builder.build_select(&parse_select(&sql)).expect_err(&sql);
+        assert!(error.equal(&tidb_plannererrors::ERR_AMBIGUOUS), "{error:?}");
+        assert_eq!(error.message(), format!("Column '{column}' in field list is ambiguous"));
+    }
+}
+
 fn parse_select_with_sql_mode(sql: &str, sql_mode: tidb_lexer::SqlMode) -> SelectStmt {
     match tidb_parser::parse_with_sql_mode(sql, sql_mode).expect("the seam's SQL parses") {
         Stmt::Query(query) => match query.into_inner() {
