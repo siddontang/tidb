@@ -14,6 +14,57 @@
 
 use super::*;
 
+/// Go opens the session delta collector only while Domain.StatsUpdating().
+/// Start the usage workers as the server does, then check the persisted
+/// delta separately from ANALYZE's own row count.
+#[test]
+fn session_stats_delta_requires_a_positive_server_lease() {
+    use tidb_domain_core::node_config::StatsLease;
+
+    for (lease, expected) in [
+        (StatsLease::Zero, ["1", "0"]),
+        (StatsLease::Disabled, ["1", "0"]),
+        (StatsLease::Positive(Duration::from_secs(3)), ["3", "2"]),
+    ] {
+        let (stack, _users) = cop_backed_stack_with_stats_lease(Some(lease));
+        stack.factory.start_stats_usage_workers(lease);
+        let mut session = stack.factory.open_session(session_context(209)).unwrap();
+        rows(&mut session, "USE test");
+        rows(&mut session, "CREATE TABLE lease_delta (a INT)");
+        rows(&mut session, "INSERT INTO lease_delta VALUES (1)");
+        rows(&mut session, "ANALYZE TABLE lease_delta");
+        rows(&mut session, "INSERT INTO lease_delta VALUES (2),(3)");
+        rows(&mut session, "FLUSH STATS_DELTA test.lease_delta");
+        let id = table_id_of(&mut session, "lease_delta");
+        let sql = format!("SELECT count, modify_count FROM mysql.stats_meta WHERE table_id = {id}");
+        assert_eq!(displayed(rows(&mut session, &sql)), [expected], "lease={lease:?}");
+    }
+}
+
+/// Previously the first read after static ANALYZE could see a global
+/// count left by the pre-analyze delta flush, even at zero lease.
+#[test]
+fn zero_lease_static_analyze_keeps_partitioned_point_estimates() {
+    use tidb_domain_core::node_config::StatsLease;
+
+    let (stack, _users) = cop_backed_stack_with_stats_lease(Some(StatsLease::Zero));
+    stack.factory.start_stats_usage_workers(StatsLease::Zero);
+    let mut session = stack.factory.open_session(session_context(209)).unwrap();
+    for sql in [
+        "USE test",
+        "SET @@tidb_partition_prune_mode='static'",
+        "CREATE TABLE t (a VARCHAR(255), b INT PRIMARY KEY NONCLUSTERED, KEY (a)) PARTITION BY KEY(b) PARTITIONS 3",
+        "INSERT INTO t VALUES ('Ab',1),('abc',2),('BC',3),('AC',4),('BA',5),('cda',6)",
+        "ANALYZE TABLE t",
+        "SET @@tidb_partition_prune_mode='dynamic'",
+    ] {
+        rows(&mut session, sql);
+    }
+    let sql = "EXPLAIN FORMAT='brief' SELECT * FROM t WHERE b IN (1,2)";
+    let plan = displayed(rows(&mut session, sql));
+    assert_eq!(plan[0][1], "2.00", "{plan:?}");
+}
+
 #[test]
 fn stats_ddl_wait_does_not_require_an_unready_other_subscriber() {
     let (stack, _users) =
