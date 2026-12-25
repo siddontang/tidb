@@ -226,6 +226,44 @@ fn ordering_index_selectivity_threshold_matches_go_fixture() {
 }
 
 #[test]
+fn explain_dot_includes_reader_tasks_and_pipelines() {
+    let mut session = Session::new();
+    session
+        .run("CREATE TABLE t(a INT PRIMARY KEY,b INT,c INT,d INT,INDEX ib(b),INDEX ic(c))")
+        .unwrap();
+    for (sql, reader, scans) in [
+        ("SELECT * FROM t USE INDEX()", "TableReader", &["TableFullScan"][..]),
+        ("SELECT b FROM t USE INDEX(ib) WHERE b=1", "IndexReader", &["IndexRangeScan"][..]),
+        ("SELECT * FROM t USE INDEX(ib) WHERE b=1", "IndexLookUp", &["TableRowIDScan", "IndexRangeScan"][..]),
+        (
+            "SELECT /*+ USE_INDEX_MERGE(t,ib,ic) */ * FROM t WHERE (b<50 OR c<50) AND d>100",
+            "IndexMerge",
+            &["IndexRangeScan", "IndexRangeScan", "Selection"][..],
+        ),
+    ] {
+        let rows = row_text(session.run(&format!("EXPLAIN FORMAT='dot' {sql}")));
+        let graph = &rows[0][0];
+        let root = graph.split_whitespace().nth(1).unwrap();
+        assert!(root.starts_with(&format!("{reader}_")), "{graph}");
+        assert_eq!(graph.matches("label = \"cop\"").count(), scans.len(), "{graph}");
+        let edges = graph
+            .lines()
+            .filter_map(|line| line.strip_prefix(&format!("\"{root}\" -> \"")))
+            .map(|edge| edge.trim_end_matches('"'))
+            .collect::<Vec<_>>();
+        assert_eq!(edges.len(), scans.len(), "{graph}");
+        let mut tasks = graph.split("label = \"cop\"\n").skip(1);
+        for (target, scan) in edges.iter().zip(scans) {
+            assert!(target.starts_with(&format!("{scan}_")), "{graph}");
+            assert!(tasks.next().unwrap().starts_with(&format!("\"{target}\"")), "{graph}");
+        }
+        if reader == "IndexMerge" {
+            assert!(graph.contains("\" -> \"TableRowIDScan_"), "{graph}");
+        }
+    }
+}
+
+#[test]
 fn index_merge_disjuncts_use_their_own_ranges_and_union_overlap() {
     let mut session = Session::new();
     session

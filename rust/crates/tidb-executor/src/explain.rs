@@ -681,8 +681,7 @@ fn render_physical_plan(
 /// plan rendered as one GraphViz `digraph` document in a single TEXT cell.
 /// Each task opens a `cluster<N>` subgraph labelled with its task type, then
 /// walks its operators breadth-first writing one `"parent" -> "child"` edge
-/// per child; reader/cop splits (go's `copTasks`/`pipelines` queues) do not
-/// arise at this tier, where a reader is an ordinary node of the same tree.
+/// per child. A reader's pushed-down plans have separate cop tasks.
 fn explain_dot_rows(physical: &PhysicalPlan) -> SelectMeta {
     let mut buffer = String::new();
     buffer.push_str(&format!("\ndigraph {} {{\n", physical.explain_id(false)));
@@ -705,9 +704,41 @@ fn prepare_task_dot(plan: &PhysicalPlan, task_tp: &str, buffer: &mut String) {
     if plan.children().is_empty() {
         buffer.push_str(&format!("\"{}\"\n", plan.explain_id(false)));
     }
+    let mut tasks = Vec::new();
     let mut queue = std::collections::VecDeque::new();
     queue.push_back(plan);
     while let Some(current) = queue.pop_front() {
+        // Reader inputs live outside Children(). Go queues them in breadth-first
+        // reader order, then prints the pipelines after all the cop tasks.
+        match current {
+            PhysicalPlan::TableReader(reader) => {
+                if let Some(table) = reader.table_plan.as_deref() {
+                    tasks.push((current, table));
+                }
+            }
+            PhysicalPlan::IndexReader(reader) => {
+                if let Some(index) = reader.index_plan.as_deref() {
+                    tasks.push((current, index));
+                }
+            }
+            PhysicalPlan::IndexLookUpReader(reader) => {
+                if let Some(table) = reader.table_plan.as_deref() {
+                    tasks.push((current, table));
+                }
+                if let Some(index) = reader.index_plan.as_deref() {
+                    tasks.push((current, index));
+                }
+            }
+            PhysicalPlan::IndexMergeReader(reader) => {
+                for partial in &reader.partial_plans_raw {
+                    tasks.push((current, partial));
+                }
+                if let Some(table) = reader.table_plan.as_deref() {
+                    tasks.push((current, table));
+                }
+            }
+            _ => {}
+        }
         for child in current.children() {
             buffer.push_str(&format!(
                 "\"{}\" -> \"{}\"\n",
@@ -718,6 +749,16 @@ fn prepare_task_dot(plan: &PhysicalPlan, task_tp: &str, buffer: &mut String) {
         }
     }
     buffer.push_str("}\n");
+    for (_, input) in &tasks {
+        prepare_task_dot(input, "cop", buffer);
+    }
+    for (reader, input) in tasks {
+        buffer.push_str(&format!(
+            "\"{}\" -> \"{}\"\n",
+            reader.explain_id(false),
+            input.explain_id(false)
+        ));
+    }
 }
 
 /// Go `buildExplain` for a plain EXPLAIN: the target plan is built, not run
