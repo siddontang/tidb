@@ -327,7 +327,8 @@ impl<PdC: PdClient, Req: KvRequest> PlanBuilder<PdC, Dispatch<Req>, NoTarget> {
         self
     }
 
-    /// Override the physical RPC deadline for a non-region request.
+    /// Set the deadline of each physical RPC, client-go `SendReq`'s `timeout`.
+    /// Without it the client-wide [`crate::Config::timeout`] counts.
     pub(crate) fn request_timeout(mut self, timeout: Duration) -> Self {
         self.plan.env_mut().request_timeout = Some(timeout);
         self
