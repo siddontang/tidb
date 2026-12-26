@@ -2464,6 +2464,26 @@ impl Columns for PacketLimitContext {
     }
 }
 
+// Row and batch evaluation must agree on the original
+// bytes of a no-op, NULLs, and which rows count against max_allowed_packet.
+fn assert_scalar_string_rows(
+    expression: &Expression,
+    input: &Chunk,
+    result: &Column,
+    limit: u64,
+    warnings: &[u16],
+) {
+    let ctx = PacketLimitContext::new(limit);
+    for i in 0..input.num_rows() {
+        let value = expression.eval(&ctx, input.get_row(i)).unwrap();
+        assert_eq!(value.is_null(), result.is_null(i), "row {i}");
+        if !value.is_null() {
+            assert_eq!(value.as_raw_bytes().unwrap(), result.get_raw(i).as_ref(), "row {i}");
+        }
+    }
+    assert_eq!(ctx.warning_codes(), warnings);
+}
+
 #[test]
 fn vectorized_insert_preserves_noops_and_checks_only_edited_bytes() {
     let ctx = PacketLimitContext::new(8);
@@ -2507,6 +2527,7 @@ fn vectorized_insert_preserves_noops_and_checks_only_edited_bytes() {
     assert_eq!(result.get_raw(3), b"abcdefghi");
     assert!(result.is_null(4));
     assert_eq!(result.get_raw(5), result.get_raw(2));
+    assert_scalar_string_rows(&expression, &input, &result, 8, &[1301]);
 }
 
 #[test]
@@ -2557,10 +2578,8 @@ fn vectorized_pad_matches_go_packet_order_and_malformed_utf8() {
             let mut result = Column::default();
             eval_into(&expression, EvalType::String, &ctx, &input, &mut result).unwrap();
             let binary = pad.is_binary_string();
-            assert_eq!(
-                ctx.warning_codes(),
-                if binary { vec![1301, 1301] } else { vec![1301] }
-            );
+            let warnings: &[u16] = if binary { &[1301, 1301] } else { &[1301] };
+            assert_eq!(ctx.warning_codes(), warnings);
             assert_eq!(result.is_null(0), !binary);
             for row in [1, 2, 5] {
                 assert!(result.is_null(row));
@@ -2583,6 +2602,7 @@ fn vectorized_pad_matches_go_packet_order_and_malformed_utf8() {
                 (false, _) => "\u{80}\u{80}\u{80}\u{80}\u{80}�\0\0\0".as_bytes(),
             };
             assert_eq!(result.get_raw(7), extended);
+            assert_scalar_string_rows(&expression, &input, &result, 1 << 26, warnings);
         }
     }
 }

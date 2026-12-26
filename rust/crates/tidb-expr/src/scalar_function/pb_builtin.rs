@@ -1470,10 +1470,8 @@ impl PbBuiltin {
             // builtin_string.go
             Left => Kernel::Values(|values, _| crate::string_fn::str_take(values, true, true)),
             LeftUtf8 => Kernel::Values(|values, _| crate::string_fn::str_take(values, true, false)),
-            Lpad => Kernel::Values(|values, ctx| crate::string_packet::pad(values, true, true, ctx)),
-            LpadUtf8 => Kernel::Values(|values, ctx| crate::string_packet::pad(values, true, false, ctx)),
-            Rpad => Kernel::Values(|values, ctx| crate::string_packet::pad(values, false, true, ctx)),
-            RpadUtf8 => Kernel::Values(|values, ctx| crate::string_packet::pad(values, false, false, ctx)),
+            Lpad | Rpad => Kernel::Method(super::builtin_string_vec::pad_scalar::<false>),
+            LpadUtf8 | RpadUtf8 => Kernel::Method(super::builtin_string_vec::pad_scalar::<true>),
             Locate2Args | Locate2ArgsUtf8 => Kernel::Method(locate_2_args_method),
             Locate3Args | Locate3ArgsUtf8 => Kernel::Method(locate_3_args_method),
             Instr | InstrUtf8 => Kernel::Method(instr_method),
@@ -1483,10 +1481,8 @@ impl PbBuiltin {
             MakeSet => Kernel::Values(make_set_values),
             Format => Kernel::Values(crate::string_fn::format_num),
             FormatWithLocale => Kernel::Values(crate::builtin_ext::string2::format_with_locale),
-            Insert => Kernel::Values(|values, ctx| crate::string_fn::insert_with_context(values, true, ctx)),
-            InsertUtf8 => {
-                Kernel::Values(|values, ctx| crate::string_fn::insert_with_context(values, false, ctx))
-            }
+            Insert => Kernel::Values(super::builtin_string_vec::insert_scalar::<false>),
+            InsertUtf8 => Kernel::Values(super::builtin_string_vec::insert_scalar::<true>),
             Char => Kernel::Values(crate::string_fn::char_func_with_context),
             Trim1Arg => Kernel::Row(trim_both_spaces_row),
             Trim2Args | Trim3Args => Kernel::Row(trim_row),

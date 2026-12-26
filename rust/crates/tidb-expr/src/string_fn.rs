@@ -1440,72 +1440,10 @@ fn nth_delimiter_from_right(value: &[u8], delim: &[u8], n: usize) -> Option<usiz
     matches.nth(skip)
 }
 
-/// `INSERT(str, pos, len, newstr)`: replaces the `len` characters of `str`
-/// starting at 1-based character `pos` with `newstr`. A `pos` outside
-/// `1..=len(str)` leaves `str` unchanged (matching MySQL). `NULL` if any
-/// argument is `NULL`.
-///
-/// A NEGATIVE `len` means "through the end of the string", exactly as an
-/// oversized one does -- `builtinInsertUTF8Sig.evalString` clamps both with the
-/// single condition `length > runeLength-pos+1 || length < 0`. Reading it as
-/// zero instead would splice `newstr` in without removing anything.
-pub(crate) fn str_insert(vals: &[Datum], binary: bool) -> Result<Datum, EvalError> {
-    // `pos` and `len` are Go's `types.ETInt` arguments, cast by
-    // `crate::arg_eval_type`; each body below reads the `int64` carrier
-    // `b.args[i].EvalInt` returns, so an UNSIGNED position keeps its bits
-    // rather than turning the whole call NULL.
-    let (Some(units), Some(pos), Some(len), Some(new)) = (
-        StrUnits::of(&vals[0], binary)?,
-        crate::arg_eval_type::eval_int(&vals[1])?,
-        crate::arg_eval_type::eval_int(&vals[2])?,
-        coerce_str_bytes(&vals[3])?,
-    ) else {
-        return Ok(Datum::Null);
-    };
-    let n = units.len();
-    if pos < 1 || pos as usize > n {
-        return Ok(units.pack(units.bytes().to_vec()));
-    }
-    let start = (pos - 1) as usize;
-    let remaining = n - start;
-    let take = if len < 0 || len as u64 > remaining as u64 {
-        remaining
-    } else {
-        len as usize
-    };
-    let end = start + take;
-    let mut out = units.slice(0, start).to_vec();
-    out.extend_from_slice(&new);
-    out.extend_from_slice(units.slice(end, n));
-    Ok(units.pack(out))
-}
-
 /// `MAKE_SET(bits, a, b, c, ...)`: a comma-joined set of the arguments whose
 /// 1-based position has the corresponding bit set in `bits` (arg `i` is
 /// included when bit `i-1` of `bits` is `1`). `NULL` arguments are excluded
 /// even when their bit is set (matching MySQL). `NULL` if `bits` is `NULL`.
-/// Go `builtinInsertSig` / `builtinInsertUTF8Sig`: a result longer than
-/// `max_allowed_packet` is NULL with the packet-overflow warning.
-pub(crate) fn insert_with_context(
-    vals: &[Datum],
-    binary: bool,
-    ctx: &dyn crate::Columns,
-) -> Result<Datum, EvalError> {
-    let result = str_insert(vals, binary)?;
-    let result_len = match &result {
-        Datum::String(value) => value.bytes().len(),
-        Datum::Bytes(value) => value.len(),
-        Datum::Null => return Ok(Datum::Null),
-        _ => return Err(EvalError::Unsupported("INSERT result type")),
-    };
-    if result_len as u64 > ctx.max_allowed_packet() {
-        crate::expression_errors::handle_allowed_packet_overflowed(ctx, "insert")?;
-        Ok(Datum::Null)
-    } else {
-        Ok(result)
-    }
-}
-
 pub(crate) fn make_set(vals: &[Datum]) -> Result<Datum, EvalError> {
     // `bits` is Go's `types.ETInt` argument, cast by `crate::arg_eval_type`
     // before this body runs, so a SET/ENUM/BIT operand reaches here as the

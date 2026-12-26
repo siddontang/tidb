@@ -2816,6 +2816,14 @@ mod tests;
 /// Append-only access to the byte payload of one variable-length column row.
 pub struct ByteRow<'a>(&'a mut Vec<u8>);
 
+// Scalar expressions can write one value with the same byte operations
+// as a row in a batch, without constructing a temporary column.
+impl<'a> From<&'a mut Vec<u8>> for ByteRow<'a> {
+    fn from(bytes: &'a mut Vec<u8>) -> Self {
+        Self(bytes)
+    }
+}
+
 impl ByteRow<'_> {
     /// Appends a zero-initialized region and lets the caller fill it in place.
     #[inline]

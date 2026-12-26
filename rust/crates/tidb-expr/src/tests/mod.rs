@@ -1004,23 +1004,19 @@ fn right_and_rpad_sig_source_vectors_preserve_scalar_boundaries() {
     assert_eq!(e("rpad(NULL, 6, '123')"), "NULL");
     assert_eq!(e("rpad('abc', 6, NULL)"), "NULL");
     assert_eq!(
-        string_packet::pad(
+        builtin_in(
+            "rpad",
             &[
                 Datum::new_bytes_datum(b"ab".to_vec()),
                 Datum::Int(3),
                 Datum::new_bytes_datum(vec![0xff]),
             ],
-            false,
-            true,
             &NoColumns,
         )
         .unwrap(),
         Datum::new_bytes_datum(vec![b'a', b'b', 0xff])
     );
-    assert_eq!(
-        string_packet::pad(&[], false, false, &NoColumns),
-        Err(EvalError::Unsupported("bad LPAD/RPAD arguments"))
-    );
+    assert!(eval_builtin_func("rpad", &[], &NoColumns).is_none());
 }
 
 #[test]

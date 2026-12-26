@@ -1564,6 +1564,46 @@ fn insert<const UTF8: bool>(
     })
 }
 
+fn string_result<const UTF8: bool>(bytes: Vec<u8>) -> Datum {
+    if UTF8 {
+        Datum::new_string_datum(bytes)
+    } else {
+        Datum::new_bytes_datum(bytes)
+    }
+}
+
+pub(super) fn insert_scalar<const UTF8: bool>(
+    values: &[Datum],
+    ctx: &dyn Columns,
+) -> Result<Datum, EvalError> {
+    let [source, position, length, replacement] = values else {
+        return Err(EvalError::Unsupported("bad INSERT arguments"));
+    };
+    let (Some(source), Some(position), Some(length), Some(replacement)) = (
+        crate::coerce::borrow_str_bytes(source)?,
+        crate::arg_eval_type::eval_int(position)?,
+        crate::arg_eval_type::eval_int(length)?,
+        crate::coerce::borrow_str_bytes(replacement)?,
+    ) else {
+        return Ok(Datum::Null);
+    };
+    let mut bytes = Vec::new();
+    if !insert_row::<UTF8>(
+        &source,
+        position,
+        length,
+        &replacement,
+        ctx.max_allowed_packet(),
+        ctx,
+        &mut ByteRow::from(&mut bytes),
+    )? {
+        return Ok(Datum::Null);
+    }
+    Ok(string_result::<UTF8>(bytes))
+}
+
+// Go checks the packet size only when the position selects a byte or
+// character. An out-of-range position returns the original bytes verbatim.
 fn insert_row<const UTF8: bool>(
     source: &[u8],
     position: i64,
@@ -2028,7 +2068,89 @@ fn repeat(
     Ok(())
 }
 
-/// Go's four LPAD/RPAD vector signatures read the same three typed arguments.
+/// LPAD and RPAD measure the target in bytes for binary strings and
+/// characters for text. Both execution paths use the declared result width.
+struct Pad<const UTF8: bool> {
+    left: bool,
+    packet: u64,
+    limit: i64,
+}
+
+impl<const UTF8: bool> Pad<UTF8> {
+    const UNIT: u64 = if UTF8 { 4 } else { 1 };
+
+    fn new(function: &ScalarFunction, ctx: &dyn Columns) -> Self {
+        let left = matches!(function.pb_code(), ScalarFuncSig::Lpad | ScalarFuncSig::LpadUtf8);
+        let flen = function.get_static_type().expect("LPAD/RPAD result type").flen();
+        let limit = if UTF8 {
+            flen.div_euclid(Self::UNIT as i64).min(crate::wrap_cast::MAX_BLOB_WIDTH)
+        } else {
+            flen
+        };
+        Self { left, packet: ctx.max_allowed_packet(), limit }
+    }
+
+    fn write(
+        &self,
+        source: &[u8],
+        width: i64,
+        pattern: Option<&[u8]>,
+        ctx: &dyn Columns,
+        output: &mut ByteRow<'_>,
+    ) -> Result<bool, EvalError> {
+        // Go compares uint64(width) * MaxBytesOfCharacter before checking
+        // for a NULL pattern or rejecting a width above the result type.
+        if (width as u64).wrapping_mul(Self::UNIT) > self.packet {
+            crate::expression_errors::handle_allowed_packet_overflowed(
+                ctx,
+                if self.left { "lpad" } else { "rpad" },
+            )?;
+            return Ok(false);
+        }
+        let Some(pattern) = pattern.filter(|_| width >= 0 && width <= self.limit) else {
+            return Ok(false);
+        };
+        let width = width as usize;
+        if width != 0 {
+            if UTF8 {
+                pad_text(source, width, pattern, self.left, output)?;
+            } else {
+                pad_byte_string(source, width, pattern, self.left, output);
+            }
+        }
+        Ok(true)
+    }
+}
+
+pub(super) fn pad_scalar<const UTF8: bool>(
+    function: &ScalarFunction,
+    values: &[Datum],
+    ctx: &dyn Columns,
+) -> Result<Datum, EvalError> {
+    let [source, width, pattern] = values else {
+        return Err(EvalError::Unsupported("bad LPAD/RPAD arguments"));
+    };
+    let Some(source) = crate::coerce::borrow_str_bytes(source)? else {
+        return Ok(Datum::Null);
+    };
+    if width.is_null() {
+        return Ok(Datum::Null);
+    }
+    let width = crate::cast::to_i64_signed_with_warnings(width, ctx)?;
+    let pattern = crate::coerce::borrow_str_bytes(pattern)?;
+    let mut bytes = Vec::new();
+    if !Pad::<UTF8>::new(function, ctx).write(
+        &source,
+        width,
+        pattern.as_deref(),
+        ctx,
+        &mut ByteRow::from(&mut bytes),
+    )? {
+        return Ok(Datum::Null);
+    }
+    Ok(string_result::<UTF8>(bytes))
+}
+
 fn pad<const UTF8: bool>(
     function: &ScalarFunction,
     ctx: &dyn Columns,
@@ -2038,30 +2160,16 @@ fn pad<const UTF8: bool>(
     let source = vec_eval::read_argument(&function.args[0], EvalType::String, ctx, input)?;
     let width = vec_eval::read_argument(&function.args[1], EvalType::Int, ctx, input)?;
     let pattern = vec_eval::read_argument(&function.args[2], EvalType::String, ctx, input)?;
-    let left = matches!(
-        function.pb_code(),
-        ScalarFuncSig::Lpad | ScalarFuncSig::LpadUtf8
-    );
-    let packet = ctx.max_allowed_packet();
-    let flen = function
-        .get_static_type()
-        .expect("LPAD/RPAD result type")
-        .flen();
-    let unit = if UTF8 { 4 } else { 1 };
-    let limit = if UTF8 {
-        flen.div_euclid(unit).min(crate::wrap_cast::MAX_BLOB_WIDTH)
-    } else {
-        flen
-    };
+    let pad = Pad::<UTF8>::new(function, ctx);
     let rows = input.num_rows();
-    if limit >= 0
+    if pad.limit >= 0
         && pad_packed_rows::<UTF8>(
             &source,
             &width,
             &pattern,
             rows,
-            (packet / unit as u64).min(limit as u64),
-            left,
+            (pad.packet / Pad::<UTF8>::UNIT).min(pad.limit as u64),
+            pad.left,
             result,
         )
     {
@@ -2074,26 +2182,7 @@ fn pad<const UTF8: bool>(
         let (Some(source), Some(&width)) = (sources.bytes(row), widths(row)) else {
             return Ok(false);
         };
-        let width = i64::from_ne_bytes(width);
-        if (width as u64).wrapping_mul(unit as u64) > packet {
-            crate::expression_errors::handle_allowed_packet_overflowed(
-                ctx,
-                if left { "lpad" } else { "rpad" },
-            )?;
-            return Ok(false);
-        }
-        let Some(pattern) = patterns.bytes(row).filter(|_| width >= 0 && width <= limit) else {
-            return Ok(false);
-        };
-        let width = width as usize;
-        if width != 0 {
-            if UTF8 {
-                pad_text(source, width, pattern, left, output)?;
-            } else {
-                pad_byte_string(source, width, pattern, left, output);
-            }
-        }
-        Ok(true)
+        pad.write(source, i64::from_ne_bytes(width), patterns.bytes(row), ctx, output)
     })
 }
 
