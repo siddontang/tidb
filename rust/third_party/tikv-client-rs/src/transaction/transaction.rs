@@ -55,7 +55,7 @@ use crate::retry::{
     RetryBackoffer, BO_COMMIT_TS_LAG, BO_REGION_MISS, BO_TXN_LOCK,
 };
 use crate::store::Request as StoreRequest;
-use crate::tikv::MAX_WRITE_EXECUTION_TIME;
+use crate::tikv::{MAX_WRITE_EXECUTION_TIME, READ_TIMEOUT_SHORT};
 use crate::timestamp::TimestampExt;
 use crate::transaction::buffer::{
     memdb_key_bounds, proto_mutations_from_memdb, Buffer, COMMIT_MUTATION_FLAG_CONSTRAINT_CHECK,
@@ -6710,7 +6710,7 @@ impl<PdC: PdClient> Transaction<PdC> {
         resource_group_tagger: &Option<crate::kv::ResourceGroupTagger>,
     ) -> PlanBuilder<PdC, Dispatch<TxnRequest>, NoTarget> {
         let timing_for_dispatch = timing.clone();
-        let mut plan = self.plan(TxnRequest::from(request));
+        let mut plan = self.plan(TxnRequest::from(request)).request_timeout(READ_TIMEOUT_SHORT);
         if let Some(decorated_requests) = decorated_requests {
             let resource_group_tag = resource_group_tag.to_vec();
             let resource_group_tagger = resource_group_tagger.clone();
@@ -11454,7 +11454,8 @@ impl<PdC: PdClient> Committer<PdC> {
             self.ru_details.clone(),
             ReplicaReadConfig::default(),
             TxnRequest::from(request),
-        );
+        )
+        .request_timeout(READ_TIMEOUT_SHORT);
         if !has_static_resource_group_tag && resource_group_tagger.is_some() {
             plan = plan.decorate_shard_request(
                 TxnRequest::keys,
@@ -11647,6 +11648,7 @@ impl<PdC: PdClient> Committer<PdC> {
             ReplicaReadConfig::default(),
             TxnRequest::from(req),
         )
+        .request_timeout(READ_TIMEOUT_SHORT)
         .priority(self.options.priority)
         .resolve_lock_with_context(
             self.start_version.clone(),
@@ -11997,7 +11999,8 @@ impl<PdC: PdClient> Committer<PdC> {
             self.ru_details,
             ReplicaReadConfig::default(),
             TxnRequest::from(req),
-        );
+        )
+        .request_timeout(READ_TIMEOUT_SHORT);
         if !has_static_resource_group_tag && resource_group_tagger.is_some() {
             plan = plan.decorate_shard_request(
                 TxnRequest::keys,
@@ -13327,6 +13330,53 @@ mod tests {
             format!("try to commit with invalid txnStartTS: {}", u64::MAX)
         );
         assert_eq!(dispatches.load(Ordering::Relaxed), 0);
+    }
+
+    /// client-go sends these with `ReadTimeoutShort`, whatever the client's own timeout is.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn locks_prewrites_and_commits_wait_thirty_seconds() {
+        let client = MockKvClient::with_dispatch_hook(|request: &dyn Any| {
+            Ok(if request.is::<kvrpcpb::PessimisticLockRequest>() {
+                Box::<kvrpcpb::PessimisticLockResponse>::default() as Box<dyn Any>
+            } else if request.is::<kvrpcpb::PrewriteRequest>() {
+                Box::<kvrpcpb::PrewriteResponse>::default()
+            } else {
+                assert!(request.is::<kvrpcpb::CommitRequest>());
+                Box::<kvrpcpb::CommitResponse>::default()
+            })
+        });
+        let timeouts = Arc::clone(&client.timeouts);
+        let rpc = Arc::new(MockPdClient::new(client));
+        rpc.set_timestamp(Timestamp::from_version(10));
+        let mut transaction = Transaction::new(
+            Timestamp::from_version(1),
+            rpc,
+            TransactionOptions::new_pessimistic()
+                .heartbeat_option(HeartbeatOption::NoHeartbeat)
+                .drop_check(CheckLevel::None),
+            Keyspace::Disable,
+        );
+        // One key in each of two regions: the second one's commit is that of a secondary.
+        let keys = [vec![1], vec![20]];
+        transaction.lock_keys(keys.clone()).await.unwrap();
+        for key in keys {
+            transaction.put(key, b"value".to_vec()).await.unwrap();
+        }
+        transaction.commit().await.unwrap();
+        // The secondary is committed in the background.
+        for _ in 0..500 {
+            if timeouts.lock().unwrap().len() == 6 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let mut sent = timeouts.lock().unwrap().clone();
+        sent.sort();
+        let twice = |label| [(label, Duration::from_secs(30)); 2];
+        assert_eq!(
+            sent,
+            ["kv_commit", "kv_pessimistic_lock", "kv_prewrite"].map(twice).concat()
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]

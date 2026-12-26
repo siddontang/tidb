@@ -13,6 +13,7 @@ use std::any::Any;
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::Mutex;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use derive_new::new;
@@ -62,6 +63,9 @@ pub async fn pd_rpc_client() -> PdRpcClient<MockKvConnect, RetryClient<MockClust
 pub struct MockKvClient {
     pub addr: String,
     dispatch: Option<Arc<dyn Fn(&dyn Any) -> Result<Box<dyn Any>> + Send + Sync + 'static>>,
+    /// The label and deadline of each request that was sent with its own deadline.
+    #[new(default)]
+    pub(crate) timeouts: Arc<Mutex<Vec<(&'static str, Duration)>>>,
 }
 
 impl MockKvClient {
@@ -72,6 +76,7 @@ impl MockKvClient {
         MockKvClient {
             addr: String::new(),
             dispatch: Some(Arc::new(dispatch)),
+            timeouts: Arc::default(),
         }
     }
 }
@@ -126,6 +131,15 @@ impl KvClient for MockKvClient {
             None => panic!("no dispatch hook set"),
         }
     }
+
+    async fn dispatch_with_timeout(
+        &self,
+        req: &dyn Request,
+        timeout: Option<Duration>,
+    ) -> Result<Box<dyn Any>> {
+        self.timeouts.lock().unwrap().extend(timeout.map(|timeout| (req.label(), timeout)));
+        self.dispatch(req).await
+    }
 }
 
 #[async_trait]
@@ -136,6 +150,7 @@ impl KvConnect for MockKvConnect {
         Ok(MockKvClient {
             addr: address.to_owned(),
             dispatch: None,
+            timeouts: Arc::default(),
         })
     }
 }
