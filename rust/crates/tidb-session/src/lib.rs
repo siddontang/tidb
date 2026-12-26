@@ -2955,8 +2955,10 @@ impl Session {
     }
 
     /// Runs `sql` and returns its rows or affected count: the tests' entry,
-    /// where an ANALYZE first waits for the rows it is to count.
+    /// where an ANALYZE first waits for the rows it is to count. A server
+    /// built without the test kit does not wait, as Go's does not.
     pub fn run(&mut self, sql: &str) -> Result<StmtResult, DriverError> {
+        #[cfg(any(test, feature = "testkit"))]
         testkit::commits_land_before_analyze(self, sql);
         Ok(match self.run_with_columns(sql)? {
             StmtOutput::Rows { rows, .. } => StmtResult::Rows(rows),
