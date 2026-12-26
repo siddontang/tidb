@@ -6181,6 +6181,7 @@ impl<PdC: PdClient> Transaction<PdC> {
             ReplicaReadConfig::default(),
             request,
         )
+        .request_timeout(READ_TIMEOUT_SHORT)
         .retry_multi_region(self.options.retry_options.region_backoff.clone())
         .extract_error()
         .merge(CollectSingle)
@@ -7623,6 +7624,7 @@ impl<PdC: PdClient> Transaction<PdC> {
             ReplicaReadConfig::default(),
             req,
         )
+        .request_timeout(READ_TIMEOUT_SHORT)
         .resolve_lock_with_context(
             self.timestamp.clone(),
             self.options.retry_options.lock_backoff.clone(),
@@ -8182,7 +8184,8 @@ impl<PdC: PdClient> KeepAlive<PdC> {
             self.ru_details.clone(),
             ReplicaReadConfig::default(),
             request,
-        );
+        )
+        .request_timeout(READ_TIMEOUT_SHORT);
         let region_backoff = self.options.retry_options.region_backoff.clone();
         match self.options.source_retry_owner(|| bo) {
             Some(owner) => {
@@ -9806,7 +9809,8 @@ impl<PdC: PdClient> Committer<PdC> {
             self.ru_details.clone(),
             ReplicaReadConfig::default(),
             request,
-        );
+        )
+        .request_timeout(READ_TIMEOUT_SHORT);
         if !has_static_resource_group_tag && resource_group_tagger.is_some() {
             plan = plan.decorate_shard_request(
                 |request| {
@@ -12069,7 +12073,8 @@ impl<PdC: PdClient> Committer<PdC> {
             self.ru_details.clone(),
             ReplicaReadConfig::default(),
             request,
-        );
+        )
+        .request_timeout(READ_TIMEOUT_SHORT);
         if !has_static_resource_group_tag && resource_group_tagger.is_some() {
             plan = plan.decorate_shard_request(
                 |request| request.keys.clone(),
@@ -12193,6 +12198,7 @@ impl<PdC: PdClient> Committer<PdC> {
                     ReplicaReadConfig::default(),
                     req,
                 )
+                .request_timeout(READ_TIMEOUT_SHORT)
                 .resolve_lock_with_context(
                     self.start_version.clone(),
                     self.options.retry_options.lock_backoff.clone(),
@@ -13377,6 +13383,66 @@ mod tests {
             sent,
             ["kv_commit", "kv_pessimistic_lock", "kv_prewrite"].map(twice).concat()
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn heartbeats_and_rollbacks_wait_thirty_seconds() {
+        let client = MockKvClient::with_dispatch_hook(|request: &dyn Any| {
+            Ok(if request.is::<kvrpcpb::PessimisticLockRequest>() {
+                Box::<kvrpcpb::PessimisticLockResponse>::default() as Box<dyn Any>
+            } else if request.is::<kvrpcpb::TxnHeartBeatRequest>() {
+                Box::<kvrpcpb::TxnHeartBeatResponse>::default()
+            } else if request.is::<kvrpcpb::PessimisticRollbackRequest>() {
+                Box::<kvrpcpb::PessimisticRollbackResponse>::default()
+            } else if let Some(prewrite) = request.downcast_ref::<kvrpcpb::PrewriteRequest>() {
+                assert_eq!(prewrite.start_version, 2);
+                Box::new(kvrpcpb::PrewriteResponse {
+                    errors: vec![kvrpcpb::KeyError {
+                        abort: "no".to_owned(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                })
+            } else {
+                assert!(request.is::<kvrpcpb::BatchRollbackRequest>());
+                Box::<kvrpcpb::BatchRollbackResponse>::default()
+            })
+        });
+        let timeouts = Arc::clone(&client.timeouts);
+        let rpc = Arc::new(MockPdClient::new(client));
+        rpc.set_timestamp(Timestamp::from_version(10));
+        let begin = |version, options: TransactionOptions| {
+            Transaction::new(
+                Timestamp::from_version(version),
+                Arc::clone(&rpc),
+                options.heartbeat_option(HeartbeatOption::NoHeartbeat).drop_check(CheckLevel::None),
+                Keyspace::Disable,
+            )
+        };
+        let mut pessimistic = begin(1, TransactionOptions::new_pessimistic());
+        pessimistic.lock_keys([vec![1]]).await.unwrap();
+        pessimistic.send_heart_beat().await.unwrap();
+        pessimistic.rollback().await.unwrap();
+        // One that fails after its prewrite was sent takes its locks away with the other kind of rollback.
+        let mut optimistic = begin(2, TransactionOptions::new_optimistic());
+        optimistic.put(vec![1], b"value".to_vec()).await.unwrap();
+        optimistic.commit().await.unwrap_err();
+        for _ in 0..500 {
+            if timeouts.lock().unwrap().len() == 5 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let mut sent = timeouts.lock().unwrap().clone();
+        sent.sort();
+        let labels = [
+            "kv_batch_rollback",
+            "kv_pessimistic_lock",
+            "kv_pessimistic_rollback",
+            "kv_prewrite",
+            "kv_txn_heart_beat",
+        ];
+        assert_eq!(sent, labels.map(|label| (label, Duration::from_secs(30))));
     }
 
     #[tokio::test(flavor = "multi_thread")]

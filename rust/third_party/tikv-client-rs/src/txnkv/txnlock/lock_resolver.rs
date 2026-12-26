@@ -2729,6 +2729,7 @@ impl LockResolver {
             .resource_control_option(self.ctx.resource_control.clone())
             .ru_details_option(self.ctx.ru_details.clone())
             .max_execution_duration(LOCK_RESOLVER_MAX_WRITE_EXECUTION_DURATION)
+            .request_timeout(crate::tikv::READ_TIMEOUT_SHORT)
             .count_lock_resolver_action("query_txn_status");
         let result = if let Some(owner) = &self.ctx.retry_owner {
             builder
