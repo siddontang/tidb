@@ -1195,6 +1195,8 @@ fn select_cases_inner<'a>(cases: &mut [&mut (dyn SelectCase<'a> + '_)], biased: 
             cases[index].enqueue_locked(&waiter, index);
         }
         drop(guards);
+        #[cfg(test)]
+        dst::after_enqueue();
 
         loop {
             let deadline = cases.iter().filter_map(|case| case.deadline()).chain(timeout).min();
@@ -1367,6 +1369,9 @@ macro_rules! __chan_select {
     (@default_body) => { ::core::unreachable!("a select without a default returns a case") };
     (@default_body $head:tt $body:tt) => { $body };
 }
+
+#[cfg(test)]
+mod dst;
 
 #[cfg(test)]
 mod tests {
