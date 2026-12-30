@@ -18,6 +18,7 @@
 //! the `TIDB_GOROUTINE_*` variables, which win over both, exist to measure
 //! another value without a build. Read once.
 
+use std::panic::Location;
 use std::sync::OnceLock;
 use std::time::Duration;
 
@@ -32,6 +33,22 @@ pub struct WorkerConfig {
     pub thread_name: Option<String>,
     /// Each worker's thread runs this before anything else.
     pub on_thread_start: Option<Box<dyn Fn() + Send + Sync>>,
+    /// Runs on the worker before each run of a goroutine, from its start or a
+    /// wake to its next wait. The goroutine's locals ([`GoroutineLocal`]) are
+    /// in place, so CPU time can be charged to it.
+    ///
+    /// [`GoroutineLocal`]: super::GoroutineLocal
+    pub before_run: Option<fn()>,
+    /// Runs on the worker after each run, as [`Self::before_run`] before it.
+    pub after_run: Option<fn()>,
+    /// Runs on a goroutine that is about to wait or yield, so that a check
+    /// (say, for a lock it still holds) can panic there and name the place.
+    pub on_suspend: Option<fn()>,
+    /// Gets each report of a blocked worker, instead of standard error.
+    pub on_blocked: Option<fn(&BlockedWorker)>,
+    /// How long a goroutine blocks its worker in the OS, with others waiting
+    /// to run, until it is reported (default: 1 s). Checked every 10 ms.
+    pub blocked_after: Option<Duration>,
     /// How long a worker with nothing to run spins before it parks; zero
     /// parks at once. `TIDB_GOROUTINE_IDLE_SPIN_US`.
     pub idle_spin: Option<Duration>,
@@ -50,6 +67,18 @@ pub struct WorkerConfig {
     /// How often a worker that is running goroutines polls its own sockets.
     /// `TIDB_GOROUTINE_NET_SLICE_US`.
     pub net_slice: Option<Duration>,
+}
+
+/// A goroutine that blocks its worker's thread instead of suspending.
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct BlockedWorker {
+    /// The worker's index.
+    pub worker: usize,
+    /// How long it has been blocked so far.
+    pub blocked: Duration,
+    /// Where the goroutine was started.
+    pub started_at: Option<&'static Location<'static>>,
 }
 
 static CONFIG: OnceLock<WorkerConfig> = OnceLock::new();

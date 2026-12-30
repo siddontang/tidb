@@ -343,7 +343,14 @@ impl Task {
         let worker_counts = tidb_jemalloc::exchange_thread_counts(task.running.allocation_counts.get());
         #[cfg(feature = "lock-count")]
         let worker_locks = crate::golock::count::exchange_thread_locks(task.running.lock_count.get());
+        let hooks = config::worker_config();
+        if let Some(before) = hooks.before_run {
+            before();
+        }
         let resumed = task.coroutine.resume(());
+        if let Some(after) = hooks.after_run {
+            after();
+        }
         #[cfg(feature = "lock-count")]
         task.running.lock_count.set(crate::golock::count::exchange_thread_locks(worker_locks));
         #[cfg(feature = "count-allocations")]
@@ -578,6 +585,9 @@ fn suspend_running(running: *const Running) {
     #[cfg(debug_assertions)]
     assert_no_runtime_guard_held();
     debug_assert!(!running.is_null());
+    if let Some(check) = config::worker_config().on_suspend {
+        check();
+    }
     // The runtimes it entered stay entered (see `Running::entered`).
     // SAFETY: a goroutine is running on this thread, so its yielder is live.
     unsafe { (*(*running).yielder.get()).suspend(()) };
@@ -1098,7 +1108,7 @@ mod config;
 mod netpoll;
 mod timer_heap;
 
-pub use config::{configure_workers, AlreadyConfigured, WorkerConfig};
+pub use config::{configure_workers, AlreadyConfigured, BlockedWorker, WorkerConfig};
 pub use netpoll::{Fd, TcpStream};
 
 /// One caller's wait for a name's addresses.
@@ -3173,7 +3183,7 @@ impl ThreadCpu {
 /// step and the goroutine time slice, `forcePreemptNS`).
 const SYSMON_PERIOD: std::time::Duration = std::time::Duration::from_millis(10);
 /// A worker blocked in the OS this long with goroutines waiting to run is
-/// reported.
+/// reported ([`WorkerConfig::blocked_after`] sets another time).
 const BLOCKED_REPORT: std::time::Duration = std::time::Duration::from_secs(1);
 /// In debug builds (tests), a worker blocked this long aborts the process:
 /// a deadlock fails at once with its location instead of at the test
@@ -3219,6 +3229,7 @@ fn sysmon(workers: &[Arc<Shared>]) {
         blocked: std::time::Duration,
         reported: bool,
     }
+    let blocked_after = config::worker_config().blocked_after.unwrap_or(BLOCKED_REPORT);
     let mut seen: Vec<Seen> = workers
         .iter()
         .map(|_| Seen { tick: 0, cpu: None, spun: 0, at: std::time::Instant::now(), blocked: std::time::Duration::ZERO, reported: false })
@@ -3287,7 +3298,7 @@ fn sysmon(workers: &[Arc<Shared>]) {
                 seen.blocked = std::time::Duration::ZERO;
                 seen.reported = false;
             }
-            if seen.blocked >= BLOCKED_REPORT && !seen.reported {
+            if seen.blocked >= blocked_after && !seen.reported {
                 seen.reported = true;
                 report_blocked(index, shared, seen.blocked);
             }
@@ -3324,7 +3335,12 @@ fn report_blocked(index: usize, shared: &Shared, blocked: std::time::Duration) {
     BLOCKED_REPORTS.fetch_add(1, Ordering::Relaxed);
     let at = shared.running_at.load(Ordering::Relaxed);
     // SAFETY: only ever a `&'static Location` or null.
-    let at = unsafe { at.as_ref() }.map_or_else(|| "?".to_owned(), ToString::to_string);
+    let started_at = unsafe { at.as_ref() };
+    if let Some(report) = config::worker_config().on_blocked {
+        report(&BlockedWorker { worker: index, blocked, started_at });
+        return;
+    }
+    let at = started_at.map_or_else(|| "?".to_owned(), ToString::to_string);
     eprintln!(
         "goroutine-sysmon: goroutine-worker-{index} has been blocked in the OS for {blocked:?} with goroutines \
          waiting to run; the blocking goroutine was started at {at} (a thread-blocking wait on a goroutine; \
