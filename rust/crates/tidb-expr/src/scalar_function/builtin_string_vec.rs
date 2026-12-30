@@ -1521,6 +1521,44 @@ fn insert<const UTF8: bool>(
     })
 }
 
+fn string_result<const UTF8: bool>(bytes: Vec<u8>) -> Datum {
+    if UTF8 {
+        Datum::new_string_datum(bytes)
+    } else {
+        Datum::new_bytes_datum(bytes)
+    }
+}
+
+pub(super) fn insert_scalar<const UTF8: bool>(
+    values: &[Datum],
+    ctx: &dyn Columns,
+) -> Result<Datum, EvalError> {
+    let [source, position, length, replacement] = values else {
+        return Err(EvalError::Unsupported("bad INSERT arguments"));
+    };
+    let (Some(source), Some(position), Some(length), Some(replacement)) = (
+        crate::coerce::borrow_str_bytes(source)?,
+        crate::arg_eval_type::eval_int(position)?,
+        crate::arg_eval_type::eval_int(length)?,
+        crate::coerce::borrow_str_bytes(replacement)?,
+    ) else {
+        return Ok(Datum::Null);
+    };
+    let mut bytes = Vec::new();
+    if !insert_row::<UTF8>(
+        &source,
+        position,
+        length,
+        &replacement,
+        ctx.max_allowed_packet(),
+        ctx,
+        &mut ByteRow::from(&mut bytes),
+    )? {
+        return Ok(Datum::Null);
+    }
+    Ok(string_result::<UTF8>(bytes))
+}
+
 fn insert_row<const UTF8: bool>(
     source: &[u8],
     position: i64,

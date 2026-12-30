@@ -1457,10 +1457,8 @@ impl PbBuiltin {
             MakeSet => Kernel::Values(make_set_values),
             Format => Kernel::Values(crate::string_fn::format_num),
             FormatWithLocale => Kernel::Values(crate::builtin_ext::string2::format_with_locale),
-            Insert => Kernel::Values(|values, ctx| crate::string_fn::insert_with_context(values, true, ctx)),
-            InsertUtf8 => {
-                Kernel::Values(|values, ctx| crate::string_fn::insert_with_context(values, false, ctx))
-            }
+            Insert => Kernel::Values(super::builtin_string_vec::insert_scalar::<false>),
+            InsertUtf8 => Kernel::Values(super::builtin_string_vec::insert_scalar::<true>),
             Char => Kernel::Values(crate::string_fn::char_func_with_context),
             Trim1Arg => Kernel::Row(trim_both_spaces_row),
             Trim2Args | Trim3Args => Kernel::Row(trim_row),

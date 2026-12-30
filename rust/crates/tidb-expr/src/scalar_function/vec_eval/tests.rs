@@ -2460,6 +2460,26 @@ impl Columns for PacketLimitContext {
     }
 }
 
+// Row and batch evaluation must agree on the original
+// bytes of a no-op, NULLs, and which rows count against max_allowed_packet.
+fn assert_scalar_string_rows(
+    expression: &Expression,
+    input: &Chunk,
+    result: &Column,
+    limit: u64,
+    warnings: &[u16],
+) {
+    let ctx = PacketLimitContext::new(limit);
+    for i in 0..input.num_rows() {
+        let value = expression.eval(&ctx, input.get_row(i)).unwrap();
+        assert_eq!(value.is_null(), result.is_null(i), "row {i}");
+        if !value.is_null() {
+            assert_eq!(value.as_raw_bytes().unwrap(), result.get_raw(i).as_ref(), "row {i}");
+        }
+    }
+    assert_eq!(ctx.warning_codes(), warnings);
+}
+
 #[test]
 fn vectorized_insert_preserves_noops_and_checks_only_edited_bytes() {
     let ctx = PacketLimitContext::new(8);
@@ -2503,6 +2523,7 @@ fn vectorized_insert_preserves_noops_and_checks_only_edited_bytes() {
     assert_eq!(result.get_raw(3), b"abcdefghi");
     assert!(result.is_null(4));
     assert_eq!(result.get_raw(5), result.get_raw(2));
+    assert_scalar_string_rows(&expression, &input, &result, 8, &[1301]);
 }
 
 #[test]
