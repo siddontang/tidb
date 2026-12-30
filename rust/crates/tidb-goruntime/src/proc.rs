@@ -1098,6 +1098,7 @@ mod config;
 mod netpoll;
 mod timer_heap;
 
+pub use config::{configure_workers, AlreadyConfigured, WorkerConfig};
 pub use netpoll::{Fd, TcpStream};
 
 /// One caller's wait for a name's addresses.
@@ -1463,15 +1464,19 @@ struct Unstarted {
 /// `runnext` for ~3 us; a goroutine here cannot move once it runs, so the
 /// window is longer: a short statement's helpers start on its worker within
 /// it, and only work that queues behind a busy worker moves.
+/// [`WorkerConfig::steal_after`] and `TIDB_GOROUTINE_STEAL_US` set another.
 const STEAL_AFTER_NS: u64 = 100_000;
 
-/// [`STEAL_AFTER_NS`], raised by tests that check where a helper runs (an
-/// OS scheduling delay of the caller's thread would otherwise let an idle
-/// worker take it, as designed).
-static STEAL_AFTER: AtomicU64 = AtomicU64::new(STEAL_AFTER_NS);
+/// [`steal_after_ns`] for tests that check where a helper runs (an OS
+/// scheduling delay of the caller's thread would otherwise let an idle
+/// worker take it, as designed); zero leaves the configured time.
+static STEAL_AFTER: AtomicU64 = AtomicU64::new(0);
 
 fn steal_after_ns() -> u64 {
-    STEAL_AFTER.load(Ordering::Relaxed)
+    match STEAL_AFTER.load(Ordering::Relaxed) {
+        0 => config::tunables().steal_after_ns,
+        pinned => pinned,
+    }
 }
 
 /// What sysmon reads of a worker thread.
@@ -2007,11 +2012,14 @@ impl Shared {
                 .is_some_and(|front| now.saturating_sub(front.queued_at) >= wait_ns)
     }
 
-    /// Go `wakep`: an unstarted goroutine or I/O task waited [`STEAL_AFTER_NS`], so
-    /// one idle worker is woken to take it (at most once per window).
+    /// Go `wakep`: an unstarted goroutine waited [`steal_after_ns`], or an I/O
+    /// task [`STEAL_AFTER_NS`], so one idle worker is woken to take it (at most
+    /// once per window, the shorter of the two).
     fn wake_thief(&self, now: u64) {
-        if now.saturating_sub(self.thief_woken_at.load(Ordering::Relaxed)) < STEAL_AFTER_NS
-            || !self.starving(now, steal_after_ns())
+        let steal_after = steal_after_ns();
+        let window = steal_after.min(STEAL_AFTER_NS);
+        if now.saturating_sub(self.thief_woken_at.load(Ordering::Relaxed)) < window
+            || !self.starving(now, steal_after)
         {
             return;
         }
@@ -2996,6 +3004,7 @@ fn workers() -> &'static Workers {
     static WORKERS: OnceLock<Workers> = OnceLock::new();
     WORKERS.get_or_init(|| {
         WORKERS_CREATED.store(true, Ordering::Release);
+        let config = config::worker_config();
         let shared = (0..gomaxprocs())
             .map(|index| {
                 let shared = Arc::new(Shared {
@@ -3024,9 +3033,18 @@ fn workers() -> &'static Workers {
                     netpoll: AtomicBool::new(false),
                 });
                 let worker = Arc::clone(&shared);
-                std::thread::Builder::new()
-                    .name(format!("goroutine-worker-{index}"))
-                    .spawn(move || run_worker(worker))
+                let name = config.thread_name.as_deref().unwrap_or("goroutine-worker");
+                let mut thread = std::thread::Builder::new().name(format!("{name}-{index}"));
+                if let Some(size) = config.stack_size {
+                    thread = thread.stack_size(size);
+                }
+                thread
+                    .spawn(move || {
+                        if let Some(start) = &config.on_thread_start {
+                            start();
+                        }
+                        run_worker(worker);
+                    })
                     .expect("goroutine worker thread");
                 shared
             })
