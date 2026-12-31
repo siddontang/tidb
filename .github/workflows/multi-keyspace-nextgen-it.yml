@@ -22,9 +22,9 @@
 # repository is the one that is tested: its pd-server is built, the 4 shards run
 # with Go PD and again with it, and the run fails if a case that passes with Go PD
 # does not pass with rust-pd. All of that happens in the caller's repository, so
-# this one needs no access to it, and no secret. Only the job rust-pd sees the
-# source of the caller, and it runs nothing of this repository. The other jobs get
-# its binary, and no token.
+# this one needs no access to it, and no secret. Only the job rust-pd has access to
+# the contents of the caller, and it runs nothing of this repository. The other jobs
+# get its binary.
 #
 # PD, TiKV and tikv-worker come from PingCAP's public OCI registry (anonymous,
 # no secret, so pull requests from forks run this too). The newest next-gen
@@ -81,8 +81,9 @@ concurrency:
   group: multi-keyspace-nextgen-it-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
-permissions:
-  contents: read
+# Each job gets a token of the calling repository, so none may read there but rust-pd.
+# What the others check out is public.
+permissions: {}
 
 env:
   CARGO_TERM_COLOR: always
@@ -140,6 +141,8 @@ jobs:
 
   rust-pd:
     if: inputs.tidb_ref
+    permissions:
+      contents: read
     runs-on: ubuntu-latest
     timeout-minutes: 60
     outputs:
