@@ -98,6 +98,7 @@ jobs:
     timeout-minutes: 90
     outputs:
       corpus: ${{ steps.corpus.outputs.pin }}
+      sha: ${{ steps.corpus.outputs.sha }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -110,6 +111,7 @@ jobs:
           pin=$(cat rust/difftests/result-tests/testdata/gomaster/PIN)
           [[ "$pin" =~ ^[0-9a-f]{11,40}$ ]] || { echo "::error::PIN holds no commit: $pin"; exit 1; }
           echo "pin=$pin" >> "$GITHUB_OUTPUT"
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
       - name: Free disk space
         run: |
           sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache/CodeQL
@@ -189,7 +191,8 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           repository: ${{ inputs.tidb_ref && 'siddontang/tidb' || github.repository }}
-          ref: ${{ inputs.tidb_ref }}
+          # What the job build built: `tidb_ref` may have moved since.
+          ref: ${{ inputs.tidb_ref && needs.build.outputs.sha }}
           persist-credentials: false
       - name: System packages
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends psmisc mysql-client
@@ -296,6 +299,10 @@ jobs:
           mine = sorted(shards[me])
           main = [c for c in mine if c not in last]
           tail = [c for c in mine if c in last]
+          # The report asks for a result of each of these.
+          result = pathlib.Path(os.environ["RUNNER_TEMP"], "result")
+          result.mkdir()
+          (result / f"plan-{os.environ['PD_IMPL']}-{me + 1}.txt").write_text("".join(c + "\n" for c in mine))
           with open(os.environ["GITHUB_ENV"], "a") as env:
               env.write(f"IT_CASES={' '.join(main)}\nIT_LAST={' '.join(tail)}\n")
           print(f"shard {me + 1}/{n}: {len(mine)} of {len(cases)} cases, ~{load[me]} s")
@@ -568,7 +575,7 @@ jobs:
           pds = {"go": f"Go PD `{env['PD_TAG']}`"}
           if env["RUST_PD_SHA"]:
               pds["rust"] = f"rust-pd `{env['RUST_PD_SHA'][:10]}`"
-          s, result, short, worse = [], {}, {}, []
+          s, result, faults, worse = [], {}, [], []
           for pd, label in pds.items():
               rows, shards = [], []
               for path in sorted(glob.glob(f"result/shard-{pd}-*.tsv")):
@@ -584,9 +591,14 @@ jobs:
                     "",
                     "| shard | cases | seconds |", "|---|---|---|"]
               s += [f"| {n} | {c} | {t} |" for n, c, t in shards]
-              if len(shards) < 4:
-                  short[pd] = len(shards)
-                  s += ["", f"**Only {len(shards)} of 4 shards produced results.**"]
+              # A shard that could not start has no plan.
+              plans = [open(path).read().split() for path in glob.glob(f"result/plan-{pd}-*.txt")]
+              lost = sorted({c for plan in plans for c in plan} - result[pd].keys())
+              if len(shards) < 4 or len(plans) < 4:
+                  faults.append(f"{pd}: only {min(len(shards), len(plans))} of 4 shards ran")
+              if lost:
+                  faults.append(f"{pd}: {len(lost)} cases without a result: {' '.join(lost)}")
+              s += [line for fault in faults if fault.startswith(f"{pd}:") for line in ("", f"**{fault}**")]
               if bad:
                   s += ["", f"<details><summary>{len(bad)} failed cases</summary>", "",
                         "| case | first error |", "|---|---|"]
@@ -607,10 +619,10 @@ jobs:
                   s += [f"| {c} | {g[1]} | {r[1]} | {(g[3] or r[3])[:200].replace('|', '/')} |" for c, g, r in diff]
           with open(env["GITHUB_STEP_SUMMARY"], "a") as f:
               f.write("\n".join(s) + "\n")
-          for pd, shards in short.items():
-              print(f"::error::{pd}: only {shards} of 4 shards produced results")
+          for fault in faults:
+              print(f"::error::{fault}")
           if worse:
               print(f"::error title=Pass with Go PD, not with rust-pd::{len(worse)}: {' '.join(worse)}")
-          if short or worse:
+          if faults or worse:
               raise SystemExit(1)
           PY
