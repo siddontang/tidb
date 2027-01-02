@@ -18,6 +18,9 @@
 //! multi-keyspace mode, so it holds the serial lock through
 //! [`ProcessModes`], which restores all three even when an assertion fails.
 
+#[path = "tenant_ru.rs"]
+mod tenant_ru;
+
 use prost::Message as _;
 use tidb_executor::exec_stmt_observation::ExecStmtObservation as _;
 use tidb_session::domain::mock_store::MockStoreDomain;
