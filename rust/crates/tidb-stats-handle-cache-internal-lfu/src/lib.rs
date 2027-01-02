@@ -86,21 +86,19 @@ impl KeySetShard {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Puts `new` in place of `old`. A table that was written after `old` stays.
+    /// Puts `new` in place of `old`. A table that was written after `old` stays,
+    /// and a deleted one stays deleted.
     fn replace(&self, key: i64, old: &Arc<Table>, new: Arc<Table>) -> bool {
         let mut shard = self.lock(key);
-        let replaced = shard.get(&key).is_none_or(|last| Arc::ptr_eq(last, old));
+        let replaced = shard.get(&key).is_some_and(|last| Arc::ptr_eq(last, old));
         if replaced {
             shard.insert(key, new);
         }
         replaced
     }
 
-    fn remove(&self, key: i64) {
-        self.shard(key)
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&key);
+    fn remove(&self, key: i64) -> bool {
+        self.lock(key).remove(&key).is_some()
     }
 
     fn values(&self) -> Vec<Arc<Table>> {
@@ -150,6 +148,9 @@ struct State {
     // Pause a live primary handle at the precise shutdown race in tests.
     #[cfg(test)]
     before_trigger: tidb_goruntime::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    // Runs when a deletion is in the primary cache's buffer.
+    #[cfg(test)]
+    deletion_queued: tidb_goruntime::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl State {
@@ -182,6 +183,17 @@ impl State {
             return true;
         }
         tables.insert(table_id, Arc::clone(table));
+        self.offer(cache, table_id, table, tables)
+    }
+
+    /// Hands the last write of a table to the primary cache, under the lock.
+    fn offer<'a>(
+        &'a self,
+        cache: &Primary,
+        table_id: i64,
+        table: &Arc<Table>,
+        mut tables: RwLockWriteGuard<'a, Tables>,
+    ) -> bool {
         while !self.set(cache, table_id, Arc::clone(table)) {
             // The thread that empties the buffer takes the lock in callbacks.
             drop(tables);
@@ -331,6 +343,8 @@ impl Lfu {
             primary: OnceLock::new(),
             #[cfg(test)]
             before_trigger: tidb_goruntime::sync::Mutex::new(None),
+            #[cfg(test)]
+            deletion_queued: tidb_goruntime::sync::Mutex::new(None),
         });
         let mut config = Config::new(
             usize::try_from((cost / 128).clamp(10, 1_000_000)).unwrap_or(10),
@@ -377,36 +391,29 @@ fn adjust_mem_cost(total_mem_cost: i64) -> Result<i64, String> {
 #[allow(clippy::len_without_is_empty)] // Go's LFU has Len, but no IsEmpty.
 impl Lfu {
     /// Go `Get`.
+    ///
+    /// `tables` answers, since it always has the last write. The primary cache can
+    /// still hold an older one until its worker has seen the rest, so it only
+    /// counts the use.
     pub fn get(&self, table_id: i64) -> Option<Arc<Table>> {
-        self.primary()
-            .as_ref()
-            .and_then(|cache| {
-                cache
-                    .get(&table_id)
-                    .map(|value| value.expect("LFU eviction trigger is not a table"))
-            })
-            .or_else(|| self.state.tables.get(table_id))
+        self.touch(table_id);
+        self.peek(table_id)
     }
 
     /// What [`Self::get`] answers, without counting a use of the table.
     pub fn peek(&self, table_id: i64) -> Option<Arc<Table>> {
-        self.primary()
-            .as_ref()
-            .and_then(|cache| cache.peek(&table_id).flatten())
-            .or_else(|| self.state.tables.get(table_id))
+        self.state.tables.get(table_id)
     }
 
     /// Go `Get` when the caller only uses the presence flag.
     pub fn contains_table(&self, table_id: i64) -> bool {
-        let resident = self
-            .primary()
-            .as_ref()
-            .and_then(|cache| cache.get_with(&table_id, Option::is_some));
-        if let Some(table) = resident {
-            assert!(table, "LFU eviction trigger is not a table");
-            true
-        } else {
-            self.state.tables.contains_key(table_id)
+        self.touch(table_id);
+        self.state.tables.contains_key(table_id)
+    }
+
+    fn touch(&self, table_id: i64) {
+        if let Some(cache) = self.primary().as_ref() {
+            cache.get_with(&table_id, |_| ());
         }
     }
 
@@ -437,10 +444,39 @@ impl Lfu {
 
     /// Go `Del`: removes the table from both cache layers.
     pub fn del(&self, table_id: i64) {
-        if let Some(cache) = self.primary().as_ref() {
-            cache.del(&table_id);
+        self.del_all(&[table_id]);
+    }
+
+    /// Removes the tables from both cache layers.
+    ///
+    /// The cache deletes a table once more when its worker comes to it, and that
+    /// also takes a table that was written since. So this waits for the worker and
+    /// then hands such a table to the cache again.
+    pub fn del_all(&self, table_ids: &[i64]) {
+        let held = |id: &&i64| self.state.tables.remove(**id);
+        let removed: Vec<i64> = table_ids.iter().filter(held).copied().collect();
+        let primary = self.primary();
+        let Some(cache) = primary.as_ref().filter(|_| !removed.is_empty()) else {
+            return;
+        };
+        // No lock is held here: the worker takes it in callbacks.
+        for id in &removed {
+            cache.del(id);
         }
-        self.state.tables.remove(table_id);
+        #[cfg(test)]
+        {
+            let hook = self.state.deletion_queued.lock().unwrap().take();
+            if let Some(hook) = hook {
+                hook();
+            }
+        }
+        cache.wait();
+        for id in removed {
+            let tables = self.state.tables.lock(id);
+            if let Some(last) = tables.get(&id).cloned() {
+                self.state.offer(cache, id, &last, tables);
+            }
+        }
     }
 
     /// Go `Cost`: the tracked memory usage of the cached tables.
@@ -630,6 +666,7 @@ mod tests {
             panic!("injected eviction callback failure");
         }));
         cache.state.add_cost(cost);
+        cache.state.tables.put(-1, Arc::clone(&table));
         cache
             .primary()
             .as_ref()
@@ -648,6 +685,133 @@ mod tests {
         cache.close();
         callbacks.on_exit(Some(new_mock_statistics_table(1, 1, true, false, false)));
         assert_eq!(cache.cost(), 0);
+    }
+
+    type Stops = (tidb_goruntime::chan::Receiver<i32>, tidb_goruntime::chan::Sender<()>);
+
+    /// Stops the worker of the cache at the first and at the second table that it
+    /// rejects. A rejected table triggers twice: in `on_reject`, then in `on_exit`.
+    fn stop_at_two_rejections(cache: &Lfu) -> Stops {
+        use std::time::Duration;
+        use tidb_goruntime::chan as mpsc;
+
+        let (entered, paused) = mpsc::unbounded();
+        let (resume, wait) = mpsc::unbounded();
+        let state = Arc::downgrade(&cache.state);
+        *cache.state.before_trigger.lock().unwrap() = Some(Box::new(move || {
+            entered.send(1).unwrap();
+            wait.recv_timeout(Duration::from_secs(10)).unwrap();
+            let owner = state.upgrade().unwrap();
+            *owner.before_trigger.lock().unwrap() = Some(Box::new(move || {
+                let owner = state.upgrade().unwrap();
+                *owner.before_trigger.lock().unwrap() = Some(Box::new(move || {
+                    entered.send(2).unwrap();
+                    wait.recv_timeout(Duration::from_secs(10)).unwrap();
+                }));
+            }));
+        }));
+        (paused, resume)
+    }
+
+    /// Tells when the next deletion is in the buffer of the primary cache.
+    fn deletion_queued(cache: &Lfu) -> tidb_goruntime::chan::Receiver<()> {
+        let (queued_tx, queued) = tidb_goruntime::chan::unbounded();
+        *cache.state.deletion_queued.lock().unwrap() =
+            Some(Box::new(move || queued_tx.send(()).unwrap()));
+        queued
+    }
+
+    fn big() -> Arc<Table> {
+        new_mock_statistics_table(64, 64, true, true, true)
+    }
+
+    /// The worker has admitted the first write of a table and not seen the second.
+    #[test]
+    fn reads_see_the_last_write_before_the_worker_does() {
+        use std::time::Duration;
+
+        let first = new_mock_statistics_table(1, 1, true, false, false);
+        let second = new_mock_statistics_table(1, 1, true, false, false);
+        let cost = first.memory_usage().total_tracking_mem_usage();
+        let cache = Lfu::new_for_test(8 * cost).unwrap();
+        let (paused, resume) = stop_at_two_rejections(&cache);
+        assert!(cache.put(1, big()));
+        assert_eq!(paused.recv_timeout(Duration::from_secs(5)).unwrap(), 1);
+        assert!(cache.put(2, Arc::clone(&first)));
+        assert!(cache.put(3, big()));
+        assert!(cache.put(2, Arc::clone(&second)));
+        resume.send(()).unwrap();
+        assert_eq!(paused.recv_timeout(Duration::from_secs(5)).unwrap(), 2);
+        let inner = cache.primary().as_ref().unwrap().peek(&2_i64).flatten();
+        // The snapshot for the planner is made of what `peek` returns.
+        let published = cache.peek(2);
+        let ordinary = cache.get(2);
+        resume.send(()).unwrap();
+        cache.wait_for_async_updates();
+        assert!(Arc::ptr_eq(&inner.unwrap(), &first), "wrong pause point");
+        assert!(Arc::ptr_eq(&published.unwrap(), &second), "stale snapshot input");
+        assert!(Arc::ptr_eq(&ordinary.unwrap(), &second), "stale Get");
+        let inner = cache.primary().as_ref().unwrap().peek(&2_i64).flatten();
+        assert!(Arc::ptr_eq(&inner.unwrap(), &second), "failed to settle");
+    }
+
+    /// A table is written again while the worker has not come to its deletion yet.
+    #[test]
+    fn a_deletion_does_not_take_a_later_write() {
+        use std::time::Duration;
+
+        let first = new_mock_statistics_table(1, 1, true, false, false);
+        let second = new_mock_statistics_table(1, 1, true, false, false);
+        let cost = |table: &Table| table.memory_usage().total_tracking_mem_usage();
+        let cache = Lfu::new_for_test(8 * cost(&first)).unwrap();
+        let (paused, resume) = stop_at_two_rejections(&cache);
+        assert!(cache.put(1, big()));
+        assert_eq!(paused.recv_timeout(Duration::from_secs(5)).unwrap(), 1);
+        assert!(cache.put(2, Arc::clone(&first)));
+        assert!(cache.put(3, big()));
+        std::thread::scope(|scope| {
+            let queued = deletion_queued(&cache);
+            scope.spawn(|| cache.del(2));
+            queued.recv_timeout(Duration::from_secs(5)).unwrap();
+            resume.send(()).unwrap();
+            assert_eq!(paused.recv_timeout(Duration::from_secs(5)).unwrap(), 2);
+            let inner = cache.primary().as_ref().unwrap().peek(&2_i64).flatten();
+            assert!(Arc::ptr_eq(&inner.unwrap(), &first), "wrong pause point");
+            assert!(cache.put(2, Arc::clone(&second)));
+            resume.send(()).unwrap();
+        });
+        cache.wait_for_async_updates();
+        let inner = cache.primary().as_ref().unwrap().peek(&2_i64).flatten();
+        assert!(Arc::ptr_eq(&inner.expect("the cache lost the table"), &second));
+        assert!(Arc::ptr_eq(&cache.peek(2).unwrap(), &second));
+        let rest = cost(&cache.peek(1).unwrap()) + cost(&cache.peek(3).unwrap());
+        assert_eq!(cache.cost(), cost(&second) + rest);
+    }
+
+    #[test]
+    fn delayed_rejection_cannot_restore_a_deleted_table() {
+        use std::time::Duration;
+        use tidb_goruntime::chan as mpsc;
+
+        let cache = Lfu::new_for_test(1).unwrap();
+        let (entered, paused) = mpsc::unbounded();
+        let (resume, wait) = mpsc::unbounded();
+        *cache.state.before_trigger.lock().unwrap() = Some(Box::new(move || {
+            entered.send(()).unwrap();
+            wait.recv_timeout(Duration::from_secs(10)).unwrap();
+        }));
+        assert!(cache.put(1, big()));
+        paused.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(cache.put(2, big()));
+        std::thread::scope(|scope| {
+            let queued = deletion_queued(&cache);
+            scope.spawn(|| cache.del(2));
+            queued.recv_timeout(Duration::from_secs(5)).unwrap();
+            resume.send(()).unwrap();
+        });
+        cache.wait_for_async_updates();
+        assert!(!cache.contains_table(2));
+        assert!(cache.peek(2).is_none());
     }
 
     /// The second write of a new table comes while the cache's worker has not
@@ -680,6 +844,61 @@ mod tests {
         // The cost is that of the tables the cache holds.
         let cost = |table: &Arc<Table>| table.memory_usage().total_tracking_mem_usage();
         assert_eq!(cache.cost(), cost(&second) + cost(&cache.get(1).unwrap()));
+    }
+
+    /// While a write waits for a full buffer, a newer write or a deletion of the
+    /// same table wins.
+    #[test]
+    fn a_write_that_waits_for_the_buffer_does_not_come_back() {
+        use std::time::Duration;
+        use tidb_goruntime::chan as mpsc;
+
+        let small = || new_mock_statistics_table(1, 1, true, false, false);
+        let filler = small();
+        let cost = filler.memory_usage().total_tracking_mem_usage();
+        let cache = Lfu::new_for_test(8 * cost).unwrap();
+        let (entered, paused) = mpsc::unbounded();
+        let (resume, wait) = mpsc::unbounded();
+        *cache.state.before_trigger.lock().unwrap() = Some(Box::new(move || {
+            entered.send(()).unwrap();
+            wait.recv_timeout(Duration::from_secs(30)).unwrap();
+        }));
+        // A table above the capacity: its rejection runs the callback.
+        assert!(cache.put(3, new_mock_statistics_table(64, 64, true, true, true)));
+        paused.recv_timeout(Duration::from_secs(5)).unwrap();
+        let primary = Arc::clone(cache.primary().as_ref().unwrap());
+        for id in 1000.. {
+            if !primary.set(&id, Some(Arc::clone(&filler)), 0) {
+                break;
+            }
+        }
+
+        let until = |reached: &dyn Fn() -> bool| {
+            for _ in 0..5000 {
+                if reached() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            panic!("the other write did not start");
+        };
+        let (old, new) = (small(), small());
+        let holds = |id, table: &Arc<Table>| {
+            cache.peek(id).is_some_and(|last| Arc::ptr_eq(&last, table))
+        };
+        std::thread::scope(|scope| {
+            scope.spawn(|| cache.put(1, Arc::clone(&old)));
+            scope.spawn(|| cache.put(2, Arc::clone(&old)));
+            until(&|| holds(1, &old) && holds(2, &old));
+            scope.spawn(|| cache.put(1, Arc::clone(&new)));
+            scope.spawn(|| cache.del(2));
+            until(&|| holds(1, &new) && cache.peek(2).is_none());
+            resume.send(()).unwrap();
+        });
+        cache.wait_for_async_updates();
+        let resident = |id: i64| primary.peek(&id).flatten();
+        assert!(holds(1, &new) && Arc::ptr_eq(&resident(1).unwrap(), &new));
+        assert!(cache.peek(2).is_none() && resident(2).is_none());
     }
 
     #[test]

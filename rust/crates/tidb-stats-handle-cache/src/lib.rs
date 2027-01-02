@@ -599,10 +599,10 @@ impl StatsCache {
             self.inner
                 .put(table.hist_coll.physical_id, Arc::clone(table));
         }
-        for id in deleted_ids {
+        for _ in deleted_ids {
             metrics::del_counter().inc();
-            self.inner.del(*id);
         }
+        self.inner.del_all(deleted_ids);
         if !skip_move_forward {
             for table in tables {
                 let old_version = self.max_table_stats_version.load(Ordering::Acquire);
